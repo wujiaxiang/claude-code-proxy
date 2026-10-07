@@ -1147,6 +1147,15 @@ def _handler_prepare_headers(target: dict, fwd_headers: dict, body_json: dict) -
     if target.get("cleanQclawBody"):
         for _hk in [k for k in fwd_headers if k.lower() == "user-agent" and k != "User-Agent"]:
             del fwd_headers[_hk]
+    # open-go handler（8094 → opencode.ai Console Go）上游自 2026-09-05 起强制要求
+    # x-opencode-session 头（每轮对话稳定 ID，用于路由亲和 / prompt-cache 命中率 / 风控）。
+    # 缺失则上游 400 MissingSessionID。网关侧兜底，仅作用于 open-go，不影响其它 target：
+    #   1) 客户端已带 x-opencode-session → 原样透传（最佳，保留真实会话缓存亲和）
+    #   2) 客户端带了 x-session-id（聚合会话粘性头，本就透传）→ 映射过去（保留亲和）
+    #   3) 都没有 → 生成 UUID（满足"不缺失"契约；代价是失去跨请求缓存亲和，但功能可用）
+    if handler == "open-go" and not any(k.lower() == "x-opencode-session" for k in fwd_headers):
+        _sid = next((v for k, v in fwd_headers.items() if k.lower() == "x-session-id"), None)
+        fwd_headers["x-opencode-session"] = _sid or f"session-{uuid.uuid4()}"
     return fwd_headers
 
 
@@ -1701,7 +1710,9 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
                     rp = target.get("routePrefix", "")
                     upstream_path = (rp.rstrip("/") + "/responses") if rp else "/responses"
             # egress SSRF 防护（Task 3）：转发前拒绝内网/元数据 targetHost，fail-closed。
-            if _is_internal_host(target["targetHost"]):
+            # target 可显式设置 "allowInternal": true 绕过（运维误配置场景下的纵深防御，
+            # 不是攻击者控制 targetHost 的场景——targets.json 由运维静态配置）。
+            if _is_internal_host(target["targetHost"]) and not target.get("allowInternal", False):
                 logger.warning(f"[{label}] blocked egress to internal host: {target['targetHost']}")
                 await _write_error_response(
                     writer, 502, f"targetHost {target['targetHost']!r} is blocked (internal/link-local range)"
