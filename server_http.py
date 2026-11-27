@@ -276,6 +276,16 @@ async def _write_response(writer, resp, *, stats=None, write_state=None, log_sse
             writer.close()
         except Exception:
             pass
+        # 释放上游连接：流式响应在客户端中途断开时未消费完，不 aclose 会泄漏
+        # 连接池槽位（对端关闭后变 CLOSE-WAIT，累积占满 max_connections →
+        # 全池 PoolTimeout 瘫痪，见 2026-09-07 聚合网关 503 事故）。
+        # 非流式 aread() 已释放，aclose 幂等无害；fake/测试对象无 aclose 静默跳过。
+        aclose = getattr(resp, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:
+                pass
 
 
 # HTTP 标准状态码 → 原因短语映射（用于状态行改写，覆盖 400-599 常见码）
