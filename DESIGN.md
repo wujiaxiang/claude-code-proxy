@@ -106,10 +106,9 @@
 - crack 类 provider 的"重新破解"按钮必须根据当前运行环境判断破解工具是否可用：
   - **copilot**：需要 `gh` CLI（GitHub CLI）在 PATH 中 → `shutil.which("gh")`
   - **codebuddy**：需要 CodeBuddy 客户端目录存在（Windows `%LOCALAPPDATA%`/`%APPDATA%`/home 下探测）
-  - **qclaw**：需要 QClaw 客户端（Windows `%APPDATA%\QClaw\app-store.json`）或环境变量 `QCLAW_API_KEY`
   - **trae-work**：预留骨架，未实现 → 永远不可用
   - trae-work 是 `enabled=false` 的预留 provider，卡片不渲染监听端口；crackEnv 检测同样返回不可用
-- **OS 支持**：codebuddy/qclaw 仅 Windows 本地破解；非 Windows 下 `_crack_env_check` 返回不可用，提示"仅支持 Windows，待后续补齐"
+- **OS 支持**：codebuddy 仅 Windows 本地破解；非 Windows 下 `_crack_env_check` 返回不可用，提示"仅支持 Windows，待后续补齐"
 - **不可用状态**：按钮置灰（`disabled` + `.te-recrack:disabled` 样式），`title` 属性显示不可用原因（如"未检测到 gh CLI，无法自动破解"）
 - **可用状态**：正常可点击
 - 检测结果由后端 `/api/targets` 返回（`crackEnv: {available: bool, reason: str}`），前端渲染时直接使用，不做运行时二次检测

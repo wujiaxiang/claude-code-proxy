@@ -11,7 +11,7 @@
 当前代理是"单主端口 + 配置文件切换"模式：
 
 - `8081`：Anthropic 协议入口（Claude Code 连接） + dashboard 管理页
-- `8082`：OpenAI 协议 TCP，通过 `PREFERRED_PROVIDER` 环境变量在 qclaw/copilot/openai 之间动态切换
+- `8082`：OpenAI 协议 TCP，通过 `PREFERRED_PROVIDER` 环境变量在 copilot/openai 之间动态切换
 - `8090`/`8091`：vendor 透明代理（openrouter / nvidia），由 `targets.json` 驱动
 - `8084`：codebuddy（已列入 targets.json，带 `apikeyEnv: CODEBUDDY_TOKEN`）
 
@@ -22,7 +22,6 @@
 | 决策点 | 结论 |
 |---|---|
 | 方案选型 | **方案 A**：除 8081 外所有端口本质都是 OpenAI 协议透传，仅 header 补充不同；破解逻辑从 server.py 拆出为独立工具 |
-| 8085 claw | claw = QClaw，qclaw 配置（模型映射/reasoning）迁到 8085 target 条目 |
 | 端口规划 | 破解类用 808x 段，免费代理用 809x 段 |
 | 管理界面 | dashboard 加表单，配置落 JSON 文件，**热生效**无需重启 |
 | isFree 字段 | 本次只存储 + 接口暴露，重试策略后续再定（预留） |
@@ -39,7 +38,6 @@
 | 8081 | dashboard + Anthropic 入口 | — | 保留，本次不改逻辑（仅增加转发目标配置字段） |
 | 8082 | copilot | `crack`（破解·质量高） | 改为固定 copilot，不再读 PREFERRED_PROVIDER |
 | 8084 | codebuddy | `crack` | 保留 |
-| 8085 | claw（QClaw） | `crack` | 新增，迁入 qclaw 配置 |
 | 8086 | trae-work | `crack` | 预留（`enabled: false`） |
 | 8090 | openrouter | `free` | 保留 |
 | 8091 | nvidia | `free` | 保留 |
@@ -73,7 +71,6 @@ Claude Code / OpenAI 客户端
 │                                                  │
 │  8082 copilot   (crack)   ──► GHE/官方 Copilot   │
 │  8084 codebuddy (crack)   ──► copilot.tencent.com│
-│  8085 qclaw     (crack)   ──► mmgrcalltoken.3g.qq.com
 │  8086 trae-work (crack)   ──► (预留)              │
 │  8090 openrouter(free)    ──► openrouter.ai      │
 │  8091 nvidia    (free)    ──► integrate.api.nvidia.com
@@ -92,8 +89,8 @@ Claude Code / OpenAI 客户端
 
 ### 核心原则
 
-1. **8081 之外所有端口 = OpenAI 透传**。差异只在 header 注入和可选的 body 清理，由 target 的 `handler` 字段选择（`passthrough` / `copilot` / `qclaw`）。破解逻辑本身不在 handler 里——由独立工具预先提取 token 写入 secrets.json。
-2. **移除 `PREFERRED_PROVIDER` 机制**。8082 不再动态切换；端口与供应商一一绑定。qclaw 的 BIG/MEDIUM/SMALL_MODEL + reasoning 配置迁移为 target 条目字段。
+1. **8081 之外所有端口 = OpenAI 透传**。差异只在 header 注入和可选的 body 清理，由 target 的 `handler` 字段选择（`passthrough` / `copilot`）。破解逻辑本身不在 handler 里——由独立工具预先提取 token 写入 secrets.json。
+2. **移除 `PREFERRED_PROVIDER` 机制**。8082 不再动态切换；端口与供应商一一绑定。
 3. **启动流程**：加载 targets.json → 对 crack 类 target 调用对应破解工具（自动提取 token 写 secrets.json；失败则等用户手工填）→ 为每个 enabled target 启动一个 asyncio TCP server。
 4. **热生效**：targets.json / secrets.json 变更（dashboard 表单或文件修改）→ mtime 轮询（2s）→ 重载配置；端口新增/移除动态生效，无需重启。
 
@@ -133,21 +130,6 @@ Claude Code / OpenAI 客户端
       "crackTool": "crack_codebuddy.py",
       "secretRef": "codebuddy_token",
       "models": ["glm-5.2", "kimi-k2.7", "deepseek-v4-pro"]
-    },
-    {
-      "label": "qclaw",
-      "listenPort": 8085,
-      "category": "crack",
-      "handler": "qclaw",
-      "targetHost": "mmgrcalltoken.3g.qq.com",
-      "targetPort": 443,
-      "targetProtocol": "https",
-      "routePrefix": "/aizone/v1",
-      "crackTool": "crack_qclaw.py",
-      "secretRef": "qclaw_api_key",
-      "models": ["pool-deepseek-v4-pro", "pool-deepseek-v4-flash", "pool-glm-5.2", "pool-kimi-k2.7-code-highspeed"],
-      "modelMapping": { "opus": "pool-deepseek-v4-pro", "sonnet": "pool-deepseek-v4-pro", "haiku": "pool-deepseek-v4-flash" },
-      "reasoning": { "big": "high", "medium": "low", "small": "low" }
     },
     {
       "label": "trae-work",
@@ -234,12 +216,10 @@ Claude Code / OpenAI 客户端
 | 顶层结构 | 数组 | **对象**（`anthropicForwardPort` + `targets` 数组） |
 | `category` | — | 新增：`crack` / `free` / `paid` |
 | `isFree` | — | 新增：仅 free/paid 使用，用户可维护，重试策略预留 |
-| `handler` | — | 新增：`passthrough`（默认）/ `copilot` / `qclaw` |
+| `handler` | — | 新增：`passthrough`（默认）/ `copilot` |
 | `crackTool` | — | 新增：破解工具脚本名 |
 | `secretRef` | — | 新增：secrets.json 中的键名 |
 | `enabled` | — | 新增：false 表示端口暂不监听（trae-work 预留） |
-| `modelMapping` | — | 新增：qclaw 特有，haiku/sonnet/opus → 模型 |
-| `reasoning` | — | 新增：qclaw 特有，big/medium/small → high/low |
 | `apikeyEnv` | 有 | **保留为 fallback**：优先 secrets.json，其次环境变量 |
 | `extraHeaders` | — | 新增：额外 header（copilot 的 Copilot-Integration-Id） |
 
@@ -249,7 +229,6 @@ Claude Code / OpenAI 客户端
 {
   "copilot_token": "github_pat_xxx",
   "codebuddy_token": "xxx",
-  "qclaw_api_key": "sk-xxx",
   "trae_work_token": ""
 }
 ```
@@ -260,7 +239,7 @@ Claude Code / OpenAI 客户端
 
 ### 4.3 `.env` 保留项
 
-非私密静态配置继续放 .env（`QCLAW_BASE_URL`、`DEBUG`、日志相关、`VENDOR_RETRY_AFTER_SECONDS` 等）。PREFERRED_PROVIDER/BIG_MODEL/MEDIUM_MODEL/SMALL_MODEL/COPILOT_*_TOKEN 等**废弃或降级为 fallback**。
+非私密静态配置继续放 .env（`DEBUG`、日志相关、`VENDOR_RETRY_AFTER_SECONDS` 等）。PREFERRED_PROVIDER/BIG_MODEL/MEDIUM_MODEL/SMALL_MODEL/COPILOT_*_TOKEN 等**废弃或降级为 fallback**。
 
 ---
 
@@ -272,7 +251,6 @@ Claude Code / OpenAI 客户端
 |---|---|---|
 | `crack_copilot.py` | 提取 Copilot GHE token | 本机 GitHub CLI（`gh auth token`）/ Copilot 客户端安装目录 |
 | `crack_codebuddy.py` | 提取 CodeBuddy token | 本机 CodeBuddy 客户端安装目录/配置 |
-| `crack_qclaw.py` | 提取 QClaw API Key | 复用现有 DPAPI 解密逻辑（`%APPDATA%\QClaw\app-store.json` + `Local State`） |
 | `crack_traework.py` | 提取 Trae Work token | 预留（未来实现） |
 
 ### 统一 CLI 接口
@@ -354,17 +332,7 @@ Claude Code / OpenAI 客户端
 
 ## 8. 数据流示例
 
-### 8.1 Crack 链路（qclaw 8085）
-
-```
-Claude Code → 8081 /v1/messages（Anthropic 翻译，LiteLLM）
-  → 转发 8085 /v1/chat/completions（OpenAI）
-    → handler=qclaw：注入 Bearer (secrets.json qclaw_api_key) + UA + body 清理
-    → httpx → mmgrcalltoken.3g.qq.com/aizone/v1/chat/completions
-    → 响应（usage 缺失 → tiktoken 估算注入）
-```
-
-### 8.2 Free 链路（openrouter 8090）
+### 8.1 Free 链路（openrouter 8090）
 
 ```
 OpenAI 客户端 → 8090 /v1/chat/completions
@@ -373,7 +341,7 @@ OpenAI 客户端 → 8090 /v1/chat/completions
   → 429 翻译 / 5xx 重试 3 次
 ```
 
-### 8.3 缺 token 场景
+### 8.2 缺 token 场景
 
 ```
 crack 端口收到请求但 secrets.json 无 key 且无环境变量 fallback
@@ -407,9 +375,7 @@ crack 端口收到请求但 secrets.json 无 key 且无环境变量 fallback
    - GET /api/targets 返回全部端口与分类
    - PUT /api/secrets/{label} 更新后热生效
    - POST /api/targets/{label}/recrack 触发
-3. **破解工具测试**：
-   - crack_qclaw.py 在无 QClaw 环境时优雅失败（退出码非 0 + 引导文案）
-4. **回归**：test_suite.py 中 8082 copilot 行为断言更新
+3. **回归**：test_suite.py 中 8082 copilot 行为断言更新
 
 ---
 
@@ -430,8 +396,8 @@ crack 端口收到请求但 secrets.json 无 key 且无环境变量 fallback
 1. targets.json 新 schema + 迁移逻辑 + 校验
 2. secrets.json 读写模块 + gitignore
 3. 统一透传引擎重构（handler 分发 + 鉴权注入 + 401 缺 token）
-4. 8082 固定 copilot / 8085 qclaw 挂接
-5. 破解工具 crack_qclaw / crack_codebuddy / crack_copilot
+4. 8082 固定 copilot 挂接
+5. 破解工具 crack_codebuddy / crack_copilot
 6. 热重载机制（mtime 轮询 + 端口 diff）
 7. dashboard REST API + 表单
 8. 测试更新 + 回归

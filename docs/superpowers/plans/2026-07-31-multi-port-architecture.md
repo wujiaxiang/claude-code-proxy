@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 将 claude-code-proxy 从"8082 单端口 + PREFERRED_PROVIDER 动态切换"改造为"一端口一供应商"的横向扩展模式：破解类(8082 copilot / 8084 codebuddy / 8085 qclaw / 8086 trae-work) + 免费类(8090-8094)，统一透传引擎 + 独立破解工具 + dashboard 管理界面 + 热生效。
+**Goal:** 将 claude-code-proxy 从"8082 单端口 + PREFERRED_PROVIDER 动态切换"改造为"一端口一供应商"的横向扩展模式：破解类(8082 copilot / 8084 codebuddy / 8086 trae-work) + 免费类(8090-8094)，统一透传引擎 + 独立破解工具 + dashboard 管理界面 + 热生效。
 
-**Architecture:** 除 8081(Anthropic 入口 + dashboard) 外，所有端口统一为 OpenAI 协议透传引擎（targets.json 驱动，handler 字段区分 passthrough/copilot/qclaw 的 header 注入与 body 清理差异）。破解逻辑从 server.py 拆为独立 CLI 脚本（crack_*.py），提取 token 写入 secrets.json（gitignore，热更新）。dashboard 升级为可写管理界面（REST API + 表单），mtime 轮询实现热生效。
+**Architecture:** 除 8081(Anthropic 入口 + dashboard) 外，所有端口统一为 OpenAI 协议透传引擎（targets.json 驱动，handler 字段区分 passthrough/copilot 的 header 注入与 body 清理差异）。破解逻辑从 server.py 拆为独立 CLI 脚本（crack_*.py），提取 token 写入 secrets.json（gitignore，热更新）。dashboard 升级为可写管理界面（REST API + 表单），mtime 轮询实现热生效。
 
 **Tech Stack:** Python 3.10+ / FastAPI / uvicorn / asyncio TCP / httpx / pydantic
 
@@ -13,10 +13,10 @@
 - 设计规格：`docs/superpowers/specs/2026-07-31-multi-port-architecture-design.md`（已批准）
 - Python 3.10+（`requires-python = ">=3.10"`）；venv 位于 `.venv/`，测试用 `.venv/bin/python`（Windows 为 `.venv\Scripts\python.exe`）
 - 项目无 pytest：新测试文件用自定义 runner（`python test_xxx.py`，main 收集 `test_*` 函数，返回非 0 表示失败），与 test_suite.py / test_dashboard.py 一致
-- **破解工具是纯独立脚本**，不 import server.py，只依赖标准库 + json + os（crack_qclaw.py 允许 import cryptography，因 venv 已有）
-- 所有 httpx 客户端必须 `trust_env=False`（绕过系统代理）；QClaw 上游必须 `User-Agent: OpenAI/JS 6.39.1`
+- **破解工具是纯独立脚本**，不 import server.py，只依赖标准库 + json + os
+- 所有 httpx 客户端必须 `trust_env=False`（绕过系统代理）
 - 配置优先级：`secrets.json` > 环境变量(`apikeyEnv`) > 客户端透传
-- 端口规划：8081 dashboard/Anthropic 入口（不动）/ 8082 copilot / 8084 codebuddy / 8085 qclaw / 8086 trae-work(enabled:false) / 8090 openrouter / 8091 nvidia / 8092 gemini-openai / 8093 opencode-zen / 8094 open-go
+- 端口规划：8081 dashboard/Anthropic 入口（不动）/ 8082 copilot / 8084 codebuddy / 8086 trae-work(enabled:false) / 8090 openrouter / 8091 nvidia / 8092 gemini-openai / 8093 opencode-zen / 8094 open-go
 - `isFree` 字段本次只存储 + API 暴露，不驱动重试行为差异（重试仍为 5xx 重试 3 次 + 429 翻译）
 - 8081 本次不改协议翻译逻辑，仅 `anthropicForwardPort` 可配置（默认 8082）
 - 提交规范：Conventional Commits（`feat:`/`fix:`/`refactor:`/`test:`/`docs:`）；提交前 `git status` 检查，不 `git add .`（`.env`、`*.log`、`.venv/`、`secrets.json` 不入库）
@@ -36,7 +36,7 @@
   - `SECRETS_PATH: Path` — `Path(__file__).parent / "secrets.json"`
   - `DEFAULT_TARGETS: dict` — 顶层默认结构 `{"anthropicForwardPort": 8082, "targets": [...]}`
   - `VALID_CATEGORIES = ("crack", "free", "paid")`
-  - `VALID_HANDLERS = ("passthrough", "copilot", "qclaw")`
+  - `VALID_HANDLERS = ("passthrough", "copilot")`
   - `load_targets(path: Path = TARGETS_PATH) -> dict` — 加载并迁移，返回 `{"anthropicForwardPort": int, "targets": list}`
   - `validate_targets(cfg: dict) -> list[str]` — 返回错误消息列表（空 = 通过）
   - `save_targets(cfg: dict, path: Path = TARGETS_PATH) -> None` — 原子写（临时文件 + rename）
@@ -89,19 +89,18 @@ def test_migrate_old_array_format():
 
 def test_load_new_object_format():
     """新格式（顶层对象）原样加载。"""
-    new = {"anthropicForwardPort": 8085, "targets": [
-        {"label": "qclaw", "listenPort": 8085, "category": "crack", "handler": "qclaw",
-         "targetHost": "mmgrcalltoken.3g.qq.com", "targetPort": 443, "targetProtocol": "https",
-         "routePrefix": "/aizone/v1", "crackTool": "crack_qclaw.py", "secretRef": "qclaw_api_key",
-         "models": []},
+    new = {"anthropicForwardPort": 8090, "targets": [
+        {"label": "openrouter", "listenPort": 8090, "category": "free", "handler": "passthrough",
+         "targetHost": "openrouter.ai", "targetPort": 443, "targetProtocol": "https",
+         "routePrefix": "/api/v1", "models": []},
     ]}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(new, f)
         p = Path(f.name)
     try:
         cfg = config_store.load_targets(p)
-        assert cfg["anthropicForwardPort"] == 8085
-        assert cfg["targets"][0]["label"] == "qclaw"
+        assert cfg["anthropicForwardPort"] == 8090
+        assert cfg["targets"][0]["label"] == "openrouter"
     finally:
         p.unlink(missing_ok=True)
 
@@ -232,7 +231,7 @@ TARGETS_PATH = Path(__file__).parent / "targets.json"
 SECRETS_PATH = Path(__file__).parent / "secrets.json"
 
 VALID_CATEGORIES = ("crack", "free", "paid")
-VALID_HANDLERS = ("passthrough", "copilot", "qclaw")
+VALID_HANDLERS = ("passthrough", "copilot")
 
 _REQUIRED_FIELDS = ("label", "listenPort", "category", "handler", "targetHost")
 
@@ -403,11 +402,11 @@ def test_repo_targets_file_valid():
     errors = config_store.validate_targets(cfg)
     assert errors == [], f"targets.json 校验失败: {errors}"
     labels = {t["label"] for t in cfg["targets"]}
-    for expected in ("copilot", "codebuddy", "qclaw", "trae-work",
+    for expected in ("copilot", "codebuddy", "trae-work",
                      "openrouter", "nvidia", "gemini-openai", "opencode-zen", "open-go"):
         assert expected in labels, f"缺少 target: {expected}"
     ports = {t["listenPort"] for t in cfg["targets"]}
-    for expected_port in (8082, 8084, 8085, 8086, 8090, 8091, 8092, 8093, 8094):
+    for expected_port in (8082, 8084, 8086, 8090, 8091, 8092, 8093, 8094):
         assert expected_port in ports, f"缺少端口: {expected_port}"
     # trae-work 预留：enabled=false
     tw = next(t for t in cfg["targets"] if t["label"] == "trae-work")
@@ -415,7 +414,7 @@ def test_repo_targets_file_valid():
 ```
 
 Run: `.venv/bin/python test_targets_schema.py`
-Expected: `FAIL test_repo_targets_file_valid`（当前 targets.json 是旧数组格式，缺 copilot/qclaw 等条目）
+Expected: `FAIL test_repo_targets_file_valid`（当前 targets.json 是旧数组格式，缺 copilot 等条目）
 
 - [ ] **Step 2: 重写 targets.json**
 
@@ -452,22 +451,6 @@ Expected: `FAIL test_repo_targets_file_valid`（当前 targets.json 是旧数组
       "secretRef": "codebuddy_token",
       "apikeyEnv": "CODEBUDDY_TOKEN",
       "models": ["deepseek-v4-pro", "deepseek-v4-flash", "glm-5.2", "glm-5.1", "kimi-k2.7", "kimi-k2.6", "minimax-m3", "minimax-m2.7"]
-    },
-    {
-      "label": "qclaw",
-      "listenPort": 8085,
-      "category": "crack",
-      "handler": "qclaw",
-      "targetHost": "mmgrcalltoken.3g.qq.com",
-      "targetPort": 443,
-      "targetProtocol": "https",
-      "routePrefix": "/aizone/v1",
-      "crackTool": "crack_qclaw.py",
-      "secretRef": "qclaw_api_key",
-      "apikeyEnv": "QCLAW_API_KEY",
-      "models": ["pool-deepseek-v4-pro", "pool-deepseek-v4-flash", "pool-glm-5.2", "pool-glm-5.1", "pool-kimi-k2.7-code-highspeed", "pool-kimi-k2.6", "pool-minimax-m3", "pool-minimax-m2.7"],
-      "modelMapping": { "opus": "pool-deepseek-v4-pro", "sonnet": "pool-deepseek-v4-pro", "haiku": "pool-deepseek-v4-flash" },
-      "reasoning": { "big": "high", "medium": "low", "small": "low" }
     },
     {
       "label": "trae-work",
@@ -671,7 +654,7 @@ def _apply_model_mapping(target: dict, body_json: dict) -> dict:
 
 
 def _handler_prepare_body(target: dict, body_bytes: bytes):
-    """按 handler 类型处理请求体：模型映射 + qclaw body 清理。
+    """按 handler 类型处理请求体：模型映射。
     返回 (new_body_bytes, body_json_or_None)。
     """
     handler = target.get("handler", "passthrough")
@@ -683,8 +666,6 @@ def _handler_prepare_body(target: dict, body_bytes: bytes):
         return body_bytes, None
     if target.get("modelMapping"):
         body_json = _apply_model_mapping(target, body_json)
-    if handler == "qclaw":
-        body_json = _clean_qclaw_body(body_json)
     return json.dumps(body_json, ensure_ascii=False).encode("utf-8"), body_json
 
 
@@ -699,9 +680,6 @@ def _handler_prepare_headers(target: dict, fwd_headers: dict, body_json: dict) -
     # 补充 header（如 copilot 的 Copilot-Integration-Id）
     for k, v in (target.get("extraHeaders") or {}).items():
         fwd_headers[k] = v
-    # qclaw 上游要求 UA
-    if handler == "qclaw":
-        fwd_headers["User-Agent"] = "OpenAI/JS 6.39.1"
     return fwd_headers
 ```
 
@@ -1012,16 +990,14 @@ timeout 25 .venv/bin/python server.py --port 8081 2>&1 | head -40 &
 sleep 8
 curl -s http://127.0.0.1:8081/__proxy_info__ ; echo
 curl -s http://127.0.0.1:8082/__proxy_info__ ; echo
-curl -s http://127.0.0.1:8085/__proxy_info__ ; echo
 curl -s http://127.0.0.1:8090/__proxy_info__ ; echo
 curl -s http://127.0.0.1:8093/__proxy_info__ ; echo
 wait
 ```
 Expected:
-- 启动日志显示各 target 端口绑定（8082/8084/8085/8090/8091/8092/8093/8094）
+- 启动日志显示各 target 端口绑定（8082/8084/8090/8091/8092/8093/8094）
 - 8086 显示 `skipped (enabled=false)`
 - 各 `/__proxy_info__` 返回对应 label/category/handler
-- 8085 qclaw 若本机无 key 显示 `secretSet: false`（Linux 下 DPAPI 不可用属预期）
 
 - [ ] **Step 5: 提交**
 
@@ -1032,10 +1008,9 @@ git commit -m "refactor: drive multi-port startup from targets.json, fix 8082 as
 
 ---
 
-### Task 5: 破解工具 — crack_qclaw / crack_codebuddy / crack_copilot / crack_traework
+### Task 5: 破解工具 — crack_codebuddy / crack_copilot / crack_traework
 
 **Files:**
-- Create: `crack_qclaw.py`
 - Create: `crack_codebuddy.py`
 - Create: `crack_copilot.py`
 - Create: `crack_traework.py`
@@ -1075,27 +1050,13 @@ def _run_tool(name, *args, env=None):
     )
 
 
-def test_crack_qclaw_fails_gracefully_linux():
-    """Linux 无 QClaw 环境：应优雅失败，退出码非 0，stdout 有引导文案。"""
-    if sys.platform == "win32":
-        return  # Windows 上可能真实解密，跳过
-    with tempfile.TemporaryDirectory() as d:
-        secrets_path = Path(d) / "secrets.json"
-        r = _run_tool("crack_qclaw.py", "--secrets", str(secrets_path),
-                      env={"APPDATA": str(Path(d) / "no-qclaw")})
-        assert r.returncode != 0, f"应失败退出，实际 rc={r.returncode}\n{r.stdout}\n{r.stderr}"
-        assert "❌" in r.stdout or "无法" in r.stdout, f"应有失败提示，实际: {r.stdout}"
-        # 不应写入 secrets.json
-        assert not secrets_path.exists() or "qclaw_api_key" not in (secrets_path.read_text() if secrets_path.exists() else "")
-
-
 def test_crack_tools_all_exist():
-    for name in ("crack_qclaw.py", "crack_codebuddy.py", "crack_copilot.py", "crack_traework.py"):
+    for name in ("crack_codebuddy.py", "crack_copilot.py", "crack_traework.py"):
         assert (ROOT / name).exists(), f"缺少 {name}"
 
 
 def test_crack_tool_help_or_usage():
-    r = _run_tool("crack_qclaw.py", "--help")
+    r = _run_tool("crack_codebuddy.py", "--help")
     assert r.returncode == 0 or "用法" in r.stdout or "--secrets" in r.stdout
 
 
@@ -1125,132 +1086,7 @@ if __name__ == "__main__":
 Run: `.venv/bin/python test_crack_tools.py`
 Expected: `FAIL test_crack_tools_all_exist`（脚本不存在）
 
-- [ ] **Step 3: 实现 crack_qclaw.py**
-
-```python
-"""crack_qclaw.py — 提取 QClaw API Key（Windows DPAPI 解密），写入 secrets.json。
-
-用法:
-  python crack_qclaw.py [--secrets secrets.json] [--force]
-
-独立脚本，不 import server.py。仅依赖标准库 + cryptography（venv 已有）。
-成功退出码 0；失败退出码 1 + 引导文案。
-"""
-import argparse
-import base64
-import json
-import os
-import sys
-from pathlib import Path
-
-SCRIPT_DIR = Path(__file__).parent
-
-
-def _dpapi_unprotect(encrypted_bytes: bytes) -> bytes:
-    import ctypes
-    import ctypes.wintypes
-
-    class _DATA_BLOB(ctypes.Structure):
-        _fields_ = [("cbData", ctypes.wintypes.DWORD),
-                    ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
-    blob_in = _DATA_BLOB(len(encrypted_bytes),
-                         ctypes.cast(ctypes.c_char_p(encrypted_bytes),
-                                     ctypes.POINTER(ctypes.c_char)))
-    blob_out = _DATA_BLOB()
-    crypt32.CryptUnprotectData.argtypes = [
-        ctypes.POINTER(_DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.wintypes.DWORD,
-        ctypes.POINTER(_DATA_BLOB)
-    ]
-    crypt32.CryptUnprotectData.restype = ctypes.wintypes.BOOL
-    ok = crypt32.CryptUnprotectData(
-        ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
-    )
-    if not ok:
-        raise OSError(f"CryptUnprotectData failed (WinError {ctypes.get_last_error()})")
-    try:
-        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
-    finally:
-        kernel32.LocalFree(blob_out.pbData)
-
-
-def _decrypt_qclaw_api_key() -> str:
-    env_key = os.environ.get("QCLAW_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    if sys.platform != "win32":
-        return ""  # DPAPI 仅 Windows
-    try:
-        appdata = os.environ.get("APPDATA", "")
-        app_store = os.path.join(appdata, "QClaw", "app-store.json")
-        local_state = os.path.join(appdata, "QClaw", "Local State")
-        if not os.path.exists(app_store):
-            return ""
-        with open(app_store, "r", encoding="utf-8") as f:
-            store = json.load(f)
-        entry = store.get("authGateway.providers.qclaw.apiKey")
-        if entry is None:
-            return ""
-        cipher_b64 = entry["cipherText"] if isinstance(entry, dict) else entry
-        raw = base64.b64decode(cipher_b64)
-        if raw[:3] != b"v10" or not os.path.exists(local_state):
-            return ""
-        with open(local_state, "r", encoding="utf-8") as f:
-            ls = json.load(f)
-        enc_key = base64.b64decode(ls["os_crypt"]["encrypted_key"])
-        if enc_key[:5] != b"DPAPI":
-            return ""
-        aes_key = _dpapi_unprotect(enc_key[5:])
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        encrypted = raw[3:]
-        nonce = encrypted[:12]
-        ct_and_tag = encrypted[12:]
-        return AESGCM(aes_key).decrypt(nonce, ct_and_tag, None).decode("utf-8").strip()
-    except Exception:
-        return ""
-
-
-def _load_secrets(path: Path) -> dict:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="提取 QClaw API Key 并写入 secrets.json")
-    parser.add_argument("--secrets", default=str(SCRIPT_DIR / "secrets.json"), help="secrets.json 路径")
-    parser.add_argument("--force", action="store_true", help="即使已有 key 也重新提取")
-    args = parser.parse_args()
-
-    secrets_path = Path(args.secrets)
-    secrets = _load_secrets(secrets_path)
-    if not args.force and secrets.get("qclaw_api_key"):
-        print(f"✅ QClaw API Key 已存在（{secrets['qclaw_api_key'][:6]}...），跳过提取（用 --force 强制重新提取）")
-        return 0
-
-    key = _decrypt_qclaw_api_key()
-    if not key:
-        print("❌ 无法本地提取 QClaw API Key")
-        print("   引导：在已登录 QClaw 的 Windows 机器上运行本脚本，")
-        print("        或手工获取 key 后到 dashboard (http://127.0.0.1:8081/dashboard) 填写。")
-        return 1
-
-    secrets["qclaw_api_key"] = key
-    secrets_path.parent.mkdir(parents=True, exist_ok=True)
-    secrets_path.write_text(json.dumps(secrets, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"✅ QClaw API Key 已更新: {key[:8]}...{key[-4:]}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-```
-
-- [ ] **Step 4: 实现 crack_codebuddy.py**
+- [ ] **Step 3: 实现 crack_codebuddy.py**
 
 ```python
 """crack_codebuddy.py — 提取 CodeBuddy token，写入 secrets.json。
@@ -1319,7 +1155,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-- [ ] **Step 5: 实现 crack_copilot.py**
+- [ ] **Step 4: 实现 crack_copilot.py**
 
 ```python
 """crack_copilot.py — 提取 GitHub Copilot GHE token，写入 secrets.json。
@@ -1398,7 +1234,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-- [ ] **Step 6: 实现 crack_traework.py**
+- [ ] **Step 5: 实现 crack_traework.py**
 
 ```python
 """crack_traework.py — 提取 Trae Work token，写入 secrets.json（预留骨架）。
@@ -1456,24 +1292,24 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-- [ ] **Step 7: 运行测试验证通过**
+- [ ] **Step 6: 运行测试验证通过**
 
 Run: `.venv/bin/python test_crack_tools.py`
 Expected: 全部 PASS
 
 手动验证：
 ```bash
-.venv/bin/python crack_qclaw.py --secrets /tmp/secrets-test.json
+.venv/bin/python crack_codebuddy.py --secrets /tmp/secrets-test.json
 echo "exit=$?"
 cat /tmp/secrets-test.json 2>/dev/null || echo "(secrets 未写入，符合预期)"
 rm -f /tmp/secrets-test.json
 ```
 
-- [ ] **Step 8: 提交**
+- [ ] **Step 7: 提交**
 
 ```bash
-git add crack_qclaw.py crack_codebuddy.py crack_copilot.py crack_traework.py test_crack_tools.py
-git commit -m "feat: add standalone crack tools (qclaw/codebuddy/copilot/traework) with unified CLI"
+git add crack_codebuddy.py crack_copilot.py crack_traework.py test_crack_tools.py
+git commit -m "feat: add standalone crack tools (codebuddy/copilot/traework) with unified CLI"
 ```
 
 ---
@@ -1551,13 +1387,11 @@ Run:
 ```bash
 timeout 20 .venv/bin/python server.py --port 8081 2>&1 | grep -E "🔓|🔑|🔀|⏸️|token|Targets loaded" | head -20 &
 sleep 8
-curl -s http://127.0.0.1:8085/__proxy_info__ | python3 -c "import json,sys; d=json.load(sys.stdin); print('8085 secretSet:', d['secretSet'])"
 curl -s http://127.0.0.1:8082/__proxy_info__ | python3 -c "import json,sys; d=json.load(sys.stdin); print('8082 secretSet:', d['secretSet'])"
 wait
 ```
 Expected:
-- 启动日志：copilot/codebuddy/qclaw 显示"缺 token，调用破解工具"（Linux 环境提取失败，但日志有引导）
-- 8085 secretSet: false（Linux 无 DPAPI）
+- 启动日志：copilot/codebuddy 显示"缺 token，调用破解工具"（Linux 环境提取失败，但日志有引导）
 
 - [ ] **Step 4: 提交**
 
@@ -1964,7 +1798,7 @@ def test_api_targets_lists_all_ports():
     conn.close()
     assert resp.status == 200
     ports = {t["listenPort"] for t in body["targets"]}
-    for p in (8082, 8084, 8085, 8086, 8090, 8091, 8092, 8093, 8094):
+    for p in (8082, 8084, 8086, 8090, 8091, 8092, 8093, 8094):
         assert p in ports, f"缺少端口 {p}"
     cats = {t["category"] for t in body["targets"]}
     assert "crack" in cats and "free" in cats and "paid" in cats, f"应含三类标签: {cats}"
@@ -1973,14 +1807,14 @@ def test_api_targets_lists_all_ports():
 def test_api_secret_update_hot_reload():
     """PUT /api/secrets/{label} 更新后 /__proxy_info__ secretSet 应变 true。"""
     conn = http.client.HTTPConnection(HOST, PORT, timeout=15)
-    conn.request("PUT", "/api/secrets/qclaw", json.dumps({"value": "sk-test-hot"}), {"Content-Type": "application/json"})
+    conn.request("PUT", "/api/secrets/codebuddy", json.dumps({"value": "test-token"}), {"Content-Type": "application/json"})
     resp = conn.getresponse()
     body = resp.read().decode("utf-8")
     conn.close()
     assert resp.status == 200, f"PUT secret 失败: {body}"
     # 清理：恢复空
     conn = http.client.HTTPConnection(HOST, PORT, timeout=15)
-    conn.request("PUT", "/api/secrets/qclaw", json.dumps({"value": ""}), {"Content-Type": "application/json"})
+    conn.request("PUT", "/api/secrets/codebuddy", json.dumps({"value": ""}), {"Content-Type": "application/json"})
     resp = conn.getresponse(); resp.read(); conn.close()
 ```
 
@@ -2028,7 +1862,6 @@ secrets.json
 {
   "copilot_token": "",
   "codebuddy_token": "",
-  "qclaw_api_key": "",
   "trae_work_token": ""
 }
 ```
@@ -2044,17 +1877,10 @@ test_suite.py 顶部（35-43 行）目前按 `PREFERRED_PROVIDER` 选模型。�
 ```python
 # ─── 8082 固定为 copilot target（横向扩展模式）───
 # 模型名：Anthropic 别名经 copilot target 的 modelMapping 映射
-_PROVIDER = os.environ.get("PREFERRED_PROVIDER", "copilot").lower()
-if _PROVIDER == "qclaw":
-    # 直接打 8085（qclaw 端口）时用 pool-* 模型
-    OAI_MODEL_BIG = os.environ.get("BIG_MODEL", "pool-glm-5.2")
-    OAI_MODEL_MED = os.environ.get("MEDIUM_MODEL", "pool-deepseek-v4-pro")
-    OAI_MODEL_SMALL = os.environ.get("SMALL_MODEL", "pool-deepseek-v4-flash")
-else:
-    # 默认：8082 = copilot，经 modelMapping 映射
-    OAI_MODEL_BIG = "opus"
-    OAI_MODEL_MED = "sonnet"
-    OAI_MODEL_SMALL = "haiku"
+# 默认：8082 = copilot，经 modelMapping 映射
+OAI_MODEL_BIG = "opus"
+OAI_MODEL_MED = "sonnet"
+OAI_MODEL_SMALL = "haiku"
 ```
 
 - [ ] **Step 3: 回归测试**
@@ -2076,7 +1902,6 @@ Run: `.venv/bin/python test_suite.py --simple` → 核对 8082 copilot 行为（
 | 8081 | Anthropic 入口 + dashboard | — | FastAPI |
 | 8082 | copilot | crack | copilot |
 | 8084 | codebuddy | crack | passthrough |
-| 8085 | claw (QClaw) | crack | qclaw |
 | 8086 | trae-work (预留) | crack | passthrough |
 | 8090 | openrouter | free | passthrough |
 | 8091 | nvidia | free | passthrough |
@@ -2087,7 +1912,7 @@ Run: `.venv/bin/python test_suite.py --simple` → 核对 8082 copilot 行为（
 - **统一透传引擎**：所有端口共享 HTTP 解析/转发/429 翻译/重试逻辑，由 `targets.json` 驱动
 - **分类**：`crack`（破解，注入 secrets.json token）/ `free`（免费，透传客户端 key）/ `paid`（收费，透传客户端 key）
 - **isFree**：管理界面维护，标记供应商 key 是否免费（重试策略预留字段）
-- **破解工具**：`crack_qclaw.py` / `crack_codebuddy.py` / `crack_copilot.py` / `crack_traework.py`，启动时自动调用，可独立 CLI 运行
+- **破解工具**：`crack_codebuddy.py` / `crack_copilot.py` / `crack_traework.py`，启动时自动调用，可独立 CLI 运行
 - **管理界面**：`http://127.0.0.1:8081/dashboard` 可编辑 token/isFree，热生效无需重启
 ```
 
@@ -2096,7 +1921,6 @@ Run: `.venv/bin/python test_suite.py --simple` → 核对 8082 copilot 行为（
 **AGENTS.md**：
 - 更新端口表（第 4 节 API 端点）
 - 更新 `.env` 说明：PREFERRED_PROVIDER 废弃，配置移入 targets.json
-- 更新 QClaw 章节：key 现在由 crack_qclaw.py 提取写 secrets.json
 - 更新代码结构行号说明
 
 **CHANGELOG.md** 追加：
@@ -2105,16 +1929,15 @@ Run: `.venv/bin/python test_suite.py --simple` → 核对 8082 copilot 行为（
 ## [Unreleased]
 
 ### Added
-- 横向扩展多端口架构：一端口一供应商（8082 copilot / 8084 codebuddy / 8085 qclaw / 8086 trae-work 预留 / 8090-8094 免费代理）
+- 横向扩展多端口架构：一端口一供应商（8082 copilot / 8084 codebuddy / 8086 trae-work 预留 / 8090-8094 免费代理）
 - targets.json 新 schema（category/isFree/handler/crackTool/secretRef/enabled/modelMapping/reasoning）
 - secrets.json 私密 key/token 存储（gitignore，dashboard 热更新）
-- 独立破解工具 crack_qclaw / crack_codebuddy / crack_copilot / crack_traework（统一 CLI）
+- 独立破解工具 crack_codebuddy / crack_copilot / crack_traework（统一 CLI）
 - dashboard 管理界面：REST API（/api/targets、/api/secrets、/api/reload、recrack）+ token/isFree 编辑表单
 - 配置热重载：mtime 轮询（2s），端口动态增删，无需重启
 
 ### Changed
 - 8082 从 PREFERRED_PROVIDER 动态切换改为固定 copilot
-- qclaw 配置从 .env 迁入 targets.json 的 8085 条目
 - 8081 转发目标由 anthropicForwardPort 配置（默认 8082）
 ```
 
@@ -2147,14 +1970,14 @@ Run:
 ```bash
 timeout 30 .venv/bin/python server.py --port 8081 2>&1 | tee /tmp/multiport-smoke.log &
 sleep 10
-for p in 8081 8082 8084 8085 8090 8091 8092 8093 8094; do
+for p in 8081 8082 8084 8090 8091 8092 8093 8094; do
   echo "--- :$p ---"
   curl -s -m 3 http://127.0.0.1:$p/__proxy_info__ | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('label'), d.get('category'), d.get('handler'))" 2>/dev/null || echo "端口 $p 异常"
 done
 grep -E "⏸️|skipped" /tmp/multiport-smoke.log || echo "8086 未监听（enabled=false 生效）"
 wait
 ```
-Expected: 8 个端口（8081-8094 除 8086）全部响应，8086 未监听
+Expected: 8 个端口（8081/8082/8084/8090-8094）全部响应，8086 未监听
 
 - [ ] **Step 3: 确认 git 状态干净（无意外文件）**
 
@@ -2165,7 +1988,7 @@ Expected: 仅有意提交的文件；`.env` / `*.log` / `.venv/` / `secrets.json
 
 向用户汇报：
 1. 端口映射表（10 端口）
-2. 新文件清单（config_store.py / crack_*.py × 4 / secrets.json / 测试 × 2）
+2. 新文件清单（config_store.py / crack_*.py × 3 / secrets.json / 测试 × 2）
 3. 管理界面用法（/dashboard → token/isFree 编辑）
 4. 破解工具用法（独立 CLI + 启动自动调用）
 5. 已知限制（trae-work 未实现破解、open-go 上游待确认、isFree 未驱动重试）

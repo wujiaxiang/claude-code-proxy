@@ -61,6 +61,7 @@
 - **聚合网关 8080 支持 `GET /v1/models`（2026-08-12）**：返回全部已配置的虚拟模型 id（OpenAI 格式 `{"object":"list","data":[{"id":...}]}`），opencode 等 OpenAI 兼容客户端可自动发现模型列表而无需手写；POST chat 请求仍按 body `model` 字段路由，不受影响（`gateways/aggregator/http_adapter.py`）
 
 ### Removed
+- **qclaw 8085 网关下线**：上游服务已下线，移除 8085 target 与 `handler=qclaw`；dashboard 的 qclaw 专属渲染分支/CSS/文案、状态查询与凭据 schema 专属逻辑，以及 `docs/qclaw.md`、`QCLAW_19000_GATEWAY_REVERSE.md` 和各文档中的 qclaw 段落/端口表条目/索引链接同步清理。
 - **legacy 单端口模式彻底下线（2026-08-08）**：8081 早期是「一个端口按 `PREFERRED_PROVIDER` 选后端 + LiteLLM 翻译」的单端口代理，多端口架构上线后这条路径已长期无人走，本次连同其全部依赖一次性删除。
   - **删除 legacy `/v1/chat/completions` 端点**：8081 不再提供 OpenAI 协议入口（各 target 端口自己的 `/v1/chat/completions` 不受影响）
   - **删除 `PREFERRED_PROVIDER` 机制**：连同 `targets.server` 段的 `preferredProvider` / `legacyModels` / `copilot` / `qclaw` 四个旧键一并移除。`DEFAULT_SERVER_CONFIG` 现在只剩 `listenPort` / `dashboardPort` / `log` / `cache` 四个键；旧配置里残留这些键不会报错，深合并时静默丢弃
