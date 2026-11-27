@@ -125,7 +125,6 @@ DASHBOARD_STYLE = """
   .card.accent-8093 { border-left: 3px solid #c084fc; }
   .card.accent-8094 { border-left: 3px solid #fbbf24; }
   .card.accent-8083 { border-left: 3px solid #38bdf8; }
-  .card.accent-8085 { border-left: 3px solid #f472b6; }
   .card.accent-8086 { border-left: 3px solid #34d399; }
   .card.accent-8080 { border-left: 3px solid #22d3ee; }
 
@@ -654,7 +653,7 @@ def _model_details_html(models, model_stats=None, label=None, edit_mode=False, c
     支持 models 为字符串列表（默认启用）、dict 列表（含 id/display_name/enabled）。
     label: target label，用于编辑入口按钮的 data-label；为 None 时无编辑能力（如 8081 卡片）。
     edit_mode: True 时返回 modal 编辑界面 HTML：全部模型 + 每个模型的 iOS 风格滑动开关（无删除按钮）。
-    can_prune: 该网关上游是否支持 /models（copilot 系支持；codebuddy/qclaw/trae-work 不支持，
+    can_prune: 该网关上游是否支持 /models（copilot 系支持；codebuddy/trae-work 不支持，
                不显示"清理过期模型"按钮，避免点击报"上游不可达"）。
     target_index: 该 target 在 targets[] 中的下标（-1 = 未知），用于 data-path 错误回显。
     """
@@ -870,7 +869,7 @@ def _build_card_html(name, note, kind_badge, status_badge, status_badge_class,
     label: target label，传递给模型编辑组件；None 时不显示编辑按钮
     port: 端口号，显示在卡片头
     meta_badges: 额外的分类标签列表 [("文本", "样式类"), ...]，如 [("破解", "b-crack"), ("免费", "b-free")...]
-    can_prune: 上游是否支持 /models 清理（copilot 系 true；codebuddy/qclaw/trae-work false 不显示清理按钮）
+    can_prune: 上游是否支持 /models 清理（copilot 系 true；codebuddy/trae-work false 不显示清理按钮）
     """
     # ── 卡片头 badges（分类 badge 带图标点 + 渐变底；状态 badge 带状态点）──
     kind_badge_class = {"破解": "b-crack", "免费": "b-free", "收费": "b-paid"}.get(str(kind_badge), "b-generic")

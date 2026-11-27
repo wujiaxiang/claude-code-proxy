@@ -43,8 +43,8 @@ from dashboard.frontend import (
 async def api_crack_status(label: str):
     """破解网关状态查询：额度明细（含过期时间）+ 签到状态 + token 有效期。
 
-    由 crack_common.CRACK_STATUS_HANDLERS 按 label 分发（trae-work 已实现，
-    codebuddy/qclaw 待接入）。
+    由 crack_common.CRACK_STATUS_HANDLERS 按 label 分发（按各网关实现情况
+    返回额度/签到/token 状态）。
     """
     if crack_common is None:
         raise HTTPException(status_code=503, detail="crack_common 模块不可用")
