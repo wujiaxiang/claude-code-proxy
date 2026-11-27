@@ -538,6 +538,16 @@ async def lifespan(app):
     except Exception as _ne:
         logger.warning(f"nous: 同步器启动失败（不影响主服务）: {_ne}")
 
+    # ── codebuddy 凭据同步：定时从 CodeBuddy CLI 的 auth 文件拷贝 accessToken 到 secrets.json 槽1
+    #    （CLI 是凭据唯一持有者/刷新者，代理只读同步，见 gateways/codebuddy.py 同步段注释）
+    codebuddy_sync_task = None
+    try:
+        from gateways.codebuddy import codebuddy_sync_loop
+        codebuddy_sync_task = asyncio.create_task(codebuddy_sync_loop())
+        await asyncio.to_thread(_codebuddy_sync_once)
+    except Exception as _ce:
+        logger.warning(f"codebuddy-sync: 启动失败（不影响主服务）: {_ce}")
+
     yield
 
     # 停止 nous 凭据同步任务
@@ -545,6 +555,14 @@ async def lifespan(app):
         nous_sync_task.cancel()
         try:
             await nous_sync_task
+        except asyncio.CancelledError:
+            pass
+
+    # 停止 codebuddy 凭据同步任务
+    if codebuddy_sync_task is not None:
+        codebuddy_sync_task.cancel()
+        try:
+            await codebuddy_sync_task
         except asyncio.CancelledError:
             pass
 
@@ -812,6 +830,18 @@ def _nous_sync_once() -> None:
         sync_nous_token()
     except Exception as e:
         logger.warning(f"nous: 启动同步失败: {e}")
+
+
+def _codebuddy_sync_once() -> None:
+    """启动时同步一次 CodeBuddy CLI 凭据到 secrets.json 槽1（线程内执行）。
+
+    只读 CLI auth 文件，不触发任何刷新（refreshToken 单次使用，刷新归 CLI 本身）。
+    """
+    try:
+        from gateways.codebuddy import sync_codebuddy_token
+        sync_codebuddy_token()
+    except Exception as e:
+        logger.warning(f"codebuddy-sync: 启动同步失败: {e}")
 
 
 async def _usage_flush_loop():
@@ -1941,10 +1971,22 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
 
 
 async def _vendor_server(host, port, target):
-    server = await asyncio.start_server(
-        lambda r, w: _handle_target_request(r, w, target),
-        host=host, port=port,
-    )
+    """启动 target 端口的透传 server。
+
+    ⚠️ 不要用 lambda 直接闭包捕获 target：热重载时 _TARGETS 会被整体替换成新对象，
+    已存在端口的 server 仍持有旧 target 快照，导致 responsesModels / models /
+    secretRef / routePrefix / normalizeSse 等行为字段的改动**不生效**——表现是
+    「配置已改、dashboard /api/targets 已显示新值，但请求仍走旧逻辑」，只能靠重启
+    进程才能生效（2026-10-30 在 8082 加 gpt-6.1-sol 到 responsesModels 时实测踩中）。
+    改为按 label 每次请求现取当前最新 target，保证热重载真正生效。
+    """
+    label = target.get("label")
+
+    async def _handle(reader, writer):
+        current = next((t for t in _TARGETS if t.get("label") == label), None) or target
+        await _handle_target_request(reader, writer, current)
+
+    server = await asyncio.start_server(_handle, host, port)
     print(f"🔀 [{target['label']}] 0.0.0.0:{port} -> {target.get('targetProtocol','https')}://{target['targetHost']}:{target.get('targetPort', 443)}")
     return server
 
