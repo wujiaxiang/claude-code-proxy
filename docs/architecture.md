@@ -13,7 +13,6 @@
 | **8082** | copilot | crack | copilot | OpenAI | GitHub Copilot Enterprise 破解透传（企业 PAT） |
 | **8083** | copilot | crack | copilot | OpenAI | 个人版 Copilot（上游 api.githubcopilot.com，与 8082 企业版账号隔离） |
 | **8084** | codebuddy | crack | passthrough | OpenAI | CodeBuddy 破解透传 |
-| **8085** | qclaw | crack | qclaw | OpenAI | QClaw 直连上游（自动解密 API Key） |
 | **8086** | trae-work | crack | trae-work | OpenAI | Trae Work 破解透传（签到/额度/续期，OpenAI↔llm_utils_chat 转换） |
 | **8090** | openrouter | free | passthrough | OpenAI | 免费透传（客户端带 key） |
 | **8091** | nvidia | free | passthrough | OpenAI | 免费透传 |
@@ -67,7 +66,7 @@ dashboard：      http://192.168.2.128:8079/dashboard
       "label": "copilot",          // 唯一标识（dashboard/API 用）
       "listenPort": 8082,          // 本机监听端口
       "category": "crack",         // crack / free / paid
-      "handler": "copilot",        // passthrough / copilot / qclaw / gemini-native / trae-work / aggregator / anthropic
+      "handler": "copilot",        // passthrough / copilot / gemini-native / trae-work / aggregator / anthropic
       "targetHost": "...",         // 上游 host
       "targetPort": 443,           // 上游端口
       "targetProtocol": "https",   // http / https
@@ -78,7 +77,6 @@ dashboard：      http://192.168.2.128:8079/dashboard
       "models": [...],                 // 模型白名单（字符串或 {id, enabled}）
       "extraHeaders": {"Copilot-Integration-Id": "..."},
       "cleanCodebuddyBody": false, // 剥离上游不兼容的推理类参数 + system prompt 热重写
-      "cleanQclawBody": false,     // qclaw body 白名单清理
       "normalizeSse": false,       // SSE 帧规范化（修不合规上游，见下）
       "normalizeFinishReason": true, // normalizeSse 子开关：finish_reason "" → null
       "stripV1": false,            // 上游 OpenAI 兼容但无 /v1 前缀（如 DeepSeek）：客户端 /v1/xxx → /xxx
@@ -173,9 +171,9 @@ passthrough 的 `/v1/messages` 请求体先经 `gateways/messages_contract.filte
 }
 ```
 
-> **只剩这四个键**（`listenPort` / `dashboardPort` / `log` / `cache`）。早期这里还有四个键（选择默认 provider、legacy 大中小模型名、copilot 配置、qclaw baseUrl），它们随 legacy 单端口模式一并删除，已不在 `DEFAULT_SERVER_CONFIG` 中；旧配置里残留会被深合并逻辑静默丢弃，不报错。models/modelDefaults 也已从顶层迁入 `targets[]` 的 anthropic target 嵌套。
+> **只剩这四个键**（`listenPort` / `dashboardPort` / `log` / `cache`）。早期这里还有若干旧键（选择默认 provider、legacy 大中小模型名、copilot 配置等），它们随 legacy 单端口模式一并删除，已不在 `DEFAULT_SERVER_CONFIG` 中；旧配置里残留会被深合并逻辑静默丢弃，不报错。models/modelDefaults 也已从顶层迁入 `targets[]` 的 anthropic target 嵌套。
 >
-> 原 copilot 段的 GHE host / integration id / 大中小模型名已**函数化**（`gateways/copilot.py` 的 `_copilot_api_base()` / `_copilot_integration_id()` / `_copilot_*_model()`），每次调用从 copilot target（8082/8083）的 `targetHost` / `extraHeaders` / `modelRoles` 实时推导；原 qclaw 段的 baseUrl 同理由 qclaw target 的 `targetHost` 承载。两者都不再需要独立配置项。
+> 原 copilot 段的 GHE host / integration id / 大中小模型名已**函数化**（`gateways/copilot.py` 的 `_copilot_api_base()` / `_copilot_integration_id()` / `_copilot_*_model()`），每次调用从 copilot target（8082/8083）的 `targetHost` / `extraHeaders` / `modelRoles` 实时推导，不再需要独立配置项。
 
 ### 全量配置导出/导入（v2）
 
@@ -398,7 +396,7 @@ dashboard「聚合网关」分组的 8080 卡片由前端 `loadAggregateStatus()
 `models[]` 别名解析（`_resolve_model_alias`）**仅 8081 Anthropic 翻译入口生效**（方案 A，2026-08-16）。该 `models[]` 与 `modelDefaults` 现位于 `targets[]` 中 `handler="anthropic"` 的 8081 target 嵌套内（server.py 启动时读此 target 填充 `_MODELS_CFG`，顶层残留的 `models/modelDefaults` 不再生效）：
 
 - **8081 `/v1/messages`**：命中且 `target.port` 等于 8081 → 改写模型名翻译转发；命中指向另一端口（含聚合网关 `agg:xxx`）→ 整体改路由到该端口；未命中 → 直接返回 404（legacy 单端口模式下线后不再有兜底路径，模型必须先在 `models[]` 里配路由）
-- **其他 target 端口**（copilot/passthrough/qclaw 等）：**不做全局别名解析**，模型名原样透传给本端口上游，各端口服务自己 `models[]` 白名单声明的模型。全局别名此前对所有端口生效，会把 8082 上 `claude-sonnet-5` / `claude-haiku-4.5` 劫持跨端口路由到 8080 聚合网关（映射 deepseek-v4-flash:agg / hy3:agg），永远到不了 8082 自己的 GHE 上游——而 GHE 原生支持 `/v1/messages` 与 `/chat/completions`（models 能力声明 + 实测 200）
+- **其他 target 端口**（copilot/passthrough 等）：**不做全局别名解析**，模型名原样透传给本端口上游，各端口服务自己 `models[]` 白名单声明的模型。全局别名此前对所有端口生效，会把 8082 上 `claude-sonnet-5` / `claude-haiku-4.5` 劫持跨端口路由到 8080 聚合网关（映射 deepseek-v4-flash:agg / hy3:agg），永远到不了 8082 自己的 GHE 上游——而 GHE 原生支持 `/v1/messages` 与 `/chat/completions`（models 能力声明 + 实测 200）
 
 示例（嵌套在 anthropic target 内）：
 
@@ -465,12 +463,11 @@ dashboard「聚合网关」分组的 8080 卡片由前端 `loadAggregateStatus()
 |---------|------|
 | `passthrough` | 原样透传（注入认证 + 可选模型映射） |
 | `copilot` | 模型映射（opus/sonnet/haiku → 从 target 的 `modelRoles` 实时推导）+ `Copilot-Integration-Id` + body 清理 |
-| `qclaw` | 去前缀、自动补 system message、body 清理、注入 `User-Agent: OpenAI/JS 6.39.1` |
 | `gemini-native` | **OpenAI ↔ Gemini 原生转换**（见下） |
 
 > **codebuddy 特例（label=codebuddy）**：上游 `copilot.tencent.com` 对所有模型拒绝非流式 chat（错误码 11101），只接受 `stream:true`。
 > 代理自动处理：客户端发非流式请求 → 检测到 11101 → 内部以 `stream:true` 重试 → 收集 SSE chunks 聚合为完整 JSON
-> （含 `reasoning_content` / `tool_calls` / `usage`）→ 返回客户端。非流式客户端也可用，行为与 copilot/qclaw 一致。
+> （含 `reasoning_content` / `tool_calls` / `usage`）→ 返回客户端。非流式客户端也可用，行为与 copilot 一致。
 
 ## gemini-native 协议转换
 
@@ -496,12 +493,10 @@ dashboard「聚合网关」分组的 8080 卡片由前端 `loadAggregateStatus()
 |------|---------|-------------|
 | `crack_copilot.py` | ✅（需 gh CLI） | ✅（gh CLI 跨平台） |
 | `crack_codebuddy.py` | ✅（探测客户端目录） | ❌ 未实现 |
-| `crack_qclaw.py` | ✅（DPAPI 解密 app-store.json） | ❌ 未实现（但 QCLAW_API_KEY 可手动设置） |
 | `crack_traework.py` | ❌ 预留 | ❌ 未实现 |
 
 > dashboard 的「重新破解」按钮通过 `_crack_env_check` 检测当前 OS 与依赖：
-> 非 Windows 的 codebuddy/qclaw 破解会提示"仅支持 Windows，待后续补齐"并置灰按钮。
-> **QClaw 例外**：即使无法本地破解，设置 `QCLAW_API_KEY` 环境变量或 dashboard 手动填写 key 后仍可直连上游。
+> 非 Windows 的 codebuddy 破解会提示"仅支持 Windows，待后续补齐"并置灰按钮。
 
 ## dashboard 管理界面
 
@@ -517,11 +512,10 @@ dashboard「聚合网关」分组的 8080 卡片由前端 `loadAggregateStatus()
 
 ## 典型错误码速查
 
-> 各网关详细排查见对应文档：🔗 [qclaw.md](qclaw.md) · [copilot.md](copilot.md) · [codebuddy.md](codebuddy.md) · [trae-work.md](trae-work.md)
+> 各网关详细排查见对应文档：🔗 [copilot.md](copilot.md) · [codebuddy.md](codebuddy.md) · [trae-work.md](trae-work.md)
 
 | 错误码 | 网关 | 含义 | 常见处理 |
 |---|---|---|---|
-| `9002` | qclaw | 登录态/API Key 失效 | 重新提取 key 或 dashboard 更新 `qclaw_api_key` |
 | `403` | copilot | token 无权限/过期/账号被踢 | 重新破解 `copilot_token` / `copilot_personal_token` |
 | `11101` | codebuddy | 上游拒绝非流式 chat（只收流式） | 代理已自动转流式聚合，客户端无需处理 |
 | `3003 all models failed` | trae-work | 模型不在多模态白名单时传图（glm 系） | 传图改用内置多模态模型（`Doubao_1_6` 等） |

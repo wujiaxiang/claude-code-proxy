@@ -1,6 +1,6 @@
 # 上游错误码映射与限流转换
 
-> 本文档说明 claude-code-proxy 如何把上游（qclaw / nvidia / openrouter / copilot 等）返回的错误
+> 本文档说明 claude-code-proxy 如何把上游（nvidia / openrouter / copilot 等）返回的错误
 > 标准化为下游客户端（opencode / Claude Code 等）能识别并重试的 **HTTP 429 + `Retry-After`**
 > 或流式 **SSE `error` 事件**。排查「请求中断 / `UnknownError` / 不重试」类问题时，先读本文。
 
@@ -14,7 +14,6 @@
 |------|-------------|-------------------|
 | **nvidia**（8091, passthrough） | 裸字符串 `ResourceExhausted: Worker local total request limit reached (32/32)`，HTTP 状态可能是 200（伪成功）或 429 | 200+裸串 → SDK 解析失败 → `UnknownError`；429 无 `Retry-After` → 无退避 |
 | **openrouter**（8090, passthrough） | `{"code":502,"message":"Upstream error from Nvidia: ResourceExhausted: ...","metadata":{...}}`，HTTP 502 | 502 透传 → SDK 当作 5xx，多数不重试（或盲目重试稳定错误） |
-| **qclaw**（8085, handler=qclaw→LiteLLM） | litellm 抛 `RateLimitError` / `ResourceExhausted` 异常 | 异常被兜成 HTTP 500 + `UnknownError` → 不重试 |
 | 标准 OpenAI 兼容 | `{"error":{"type":"rate_limit_error",...}}` | 已标准，无需转换（仍识别） |
 
 **核心目标**：把所有「限流 / 资源耗尽」类错误统一转成 **HTTP 429 + `Retry-After`**（非流式）
@@ -30,7 +29,7 @@
 # server.py
 _VENDOR_ERROR_MAPS = [
     # 字段特征(子串),      目标HTTP状态, SSE error type,     说明
-    ("ResourceExhausted", 429, "rate_limit_error", "qclaw/nvidia/openrouter 资源耗尽（并发限制）"),
+    ("ResourceExhausted", 429, "rate_limit_error", "nvidia/openrouter 资源耗尽（并发限制）"),
     ("Worker local total request limit reached", 429, "rate_limit_error", "nvidia/openrouter 本地并发已满"),
     ("rate_limit_exceeded", 429, "rate_limit_error", "OpenAI 标准限流码"),
     ("too_many_requests", 429, "rate_limit_error", "OpenAI 标准限流码"),
@@ -63,7 +62,7 @@ _VENDOR_ERROR_MAPS = [
   命中则 yield SSE `{"error":{"type":<err_type>,"message":...}}` + `data: [DONE]`，**不重试**；
   非限流 5xx 才重试 3 次；其他 4xx 直接透传原始流。
 
-### 路径 B：LiteLLM 翻译路径（`openai_chat_completions`，覆盖 qclaw/copilot/anthropic/gemini）
+### 路径 B：LiteLLM 翻译路径（`openai_chat_completions`，覆盖 copilot/anthropic/gemini）
 
 - litellm 抛异常被 `except Exception` 捕获（约 5302 行对应位置）；
 - `_is_rate_limit_error(exc)` 先按 `litellm.RateLimitError`/`RouterRateLimitError` 类型判断，
@@ -78,7 +77,7 @@ _VENDOR_ERROR_MAPS = [
 ## 4. 排查指南（遇到「不重试 / UnknownError」时）
 
 1. **确认端口与 handler**：看 `targets.json`，该端口 `handler` 是 `passthrough`（走路径 A）
-   还是 `qclaw`/`copilot`/`gemini`（走路径 B via LiteLLM）。
+   还是 `copilot`/`gemini`（走路径 B via LiteLLM）。
 2. **抓原始上游响应**：在 `proxy.log` 搜该端口的 `HTTP <status>: <body>` 行（非流式）
    或流式路径的 `upstream <status>`；确认上游到底返回了什么（状态码 + body 形态）。
 3. **对照配置表**：原始 body 里是否含 `_VENDOR_ERROR_MAPS` 中某个子串？

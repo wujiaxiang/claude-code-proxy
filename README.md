@@ -40,7 +40,7 @@ A proxy server that exposes one Anthropic-compatible entry (8081) plus one OpenA
 
    > `.env` has been removed (backup `.env.bak`); its runtime config now lives in `targets.server`. Migrate an old `.env` with `scripts/migrate_env_to_targets.py`. Private tokens stay in `secrets.json`.
    >
-   > Four keys that used to live here were dropped along with the legacy single-port mode. Leftovers in an existing config are silently ignored by the merge, not an error. Copilot's GHE host, integration id and model roles are now derived at call time from the copilot target's `targetHost` / `extraHeaders` / `modelRoles`, and QClaw's base URL from the qclaw target's `targetHost`. See [CHANGELOG.md](CHANGELOG.md) for the removal details.
+   > Four keys that used to live here were dropped along with the legacy single-port mode. Leftovers in an existing config are silently ignored by the merge, not an error. Copilot's GHE host, integration id and model roles are now derived at call time from the copilot target's `targetHost` / `extraHeaders` / `modelRoles`. See [CHANGELOG.md](CHANGELOG.md) for the removal details.
 
 5. **Run the server**:
    ```bash
@@ -71,7 +71,6 @@ Add to `~/.claude/settings.json` (any provider — only `targets.json` decides r
 | 8082 | copilot-enterprise | crack | copilot | OpenAI（GHE 企业版，收费） |
 | 8083 | copilot | crack | copilot | OpenAI（个人版） |
 | 8084 | codebuddy | crack | passthrough | OpenAI |
-| 8085 | qclaw | crack | qclaw | OpenAI |
 | 8086 | trae-work | crack | trae-work | OpenAI |
 | 8090 | openrouter | free | passthrough | OpenAI |
 | 8091 | nvidia | free | passthrough | OpenAI |
@@ -105,9 +104,9 @@ Add to `~/.claude/settings.json` (any provider — only `targets.json` decides r
 
 ## Crack Tools 🔓
 
-`crack_*.py` 系列从本地客户端提取 token 写入 `secrets.json`。**OS 支持**：仅 `crack_copilot.py` 跨平台（需 gh CLI）；codebuddy/qclaw 仅 Windows 本地破解，qclaw 可用 `QCLAW_API_KEY` 环境变量或 dashboard 手动填 key 直连。额度/签到查询由 dashboard 通过 `GET /api/crack/{label}/status` 统一展示；每日签到/刷新由 `crack_daily.py` 单一 cron 调度（`0 3 * * *`），无 key 自动跳过。
+`crack_*.py` 系列从本地客户端提取 token 写入 `secrets.json`。**OS 支持**：仅 `crack_copilot.py` 跨平台（需 gh CLI）；codebuddy 仅 Windows 本地破解。额度/签到查询由 dashboard 通过 `GET /api/crack/{label}/status` 统一展示；每日签到/刷新由 `crack_daily.py` 单一 cron 调度（`0 3 * * *`），无 key 自动跳过。
 
-🔗 各网关详细文档：[docs/copilot.md](docs/copilot.md)（双模式/额度/模型清理）· [docs/codebuddy.md](docs/codebuddy.md)（refreshToken/11101 聚合/成长任务）· [docs/qclaw.md](docs/qclaw.md)（自动解密/铁律/积分）· [docs/trae-work.md](docs/trae-work.md)（tc 加密/签到/续期/传图）· 公共层索引 [docs/crack-tools.md](docs/crack-tools.md)
+🔗 各网关详细文档：[docs/copilot.md](docs/copilot.md)（双模式/额度/模型清理）· [docs/codebuddy.md](docs/codebuddy.md)（refreshToken/11101 聚合/成长任务）· [docs/trae-work.md](docs/trae-work.md)（tc 加密/签到/续期/传图）· 公共层索引 [docs/crack-tools.md](docs/crack-tools.md)
 
 ## Windows Deployment 🪤
 
@@ -129,11 +128,9 @@ Contributions are welcome! Please feel free to submit a Pull Request. 🎁
 - [docs/architecture.md](docs/architecture.md) — 多端口架构详解（targets.json schema + 权威端口表）
 - [docs/copilot.md](docs/copilot.md) — Copilot 双模式（企业/个人）/ token 提取 / 额度 / 模型清理
 - [docs/codebuddy.md](docs/codebuddy.md) — CodeBuddy：refreshToken 轮换 / 11101 聚合 / 成长任务
-- [docs/qclaw.md](docs/qclaw.md) — QClaw：解密链路 / 三条铁律 / 积分查询 / 排查
 - [docs/trae-work.md](docs/trae-work.md) — Trae Work 破解与 API 逆向（tc 加密、接口规范、签到/额度/续期）
 - [docs/crack-tools.md](docs/crack-tools.md) — 破解公共层索引
 - [docs/windows-deployment.md](docs/windows-deployment.md) — Windows 部署指南
 - [AGENTS.md](AGENTS.md) — AI Agent 项目上下文速查
 - [DESIGN.md](DESIGN.md) — Dashboard 设计契约
 - [CHANGELOG.md](CHANGELOG.md) — 变更日志
-- [QCLAW_19000_GATEWAY_REVERSE.md](QCLAW_19000_GATEWAY_REVERSE.md) — 19000 网关逆向调研报告

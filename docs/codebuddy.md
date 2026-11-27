@@ -105,7 +105,7 @@ python crack_codebuddy.py [--secrets secrets.json] [--force]
 - 触发条件：`status == 400` 且响应体含 `"code":11101` 且 target label 为 `codebuddy`
 - 聚合函数 `_aggregate_codebuddy_stream()`：重建请求（`stream: True`）→ SSE 流收集 → 按 `choices[].index` 分组 delta → 拼装 OpenAI 格式完整响应（含 usage）
 - 聚合失败时回退：透传上游 400 给客户端
-- **效果**：非流式客户端也可用，行为与 copilot/qclaw 一致，无需客户端改动
+- **效果**：非流式客户端也可用，行为与 copilot 一致，无需客户端改动
 
 ---
 
@@ -401,7 +401,7 @@ EOF
 #### 现象（用户侧）
 
 - 走 8081 的 sonnet（映射 hy3:agg → codebuddy 8084）**100% content_filter**、零输出
-- 同会话 opus/haiku 走**其他聚合池**（qclaw / openrouter）**正常**——池成员不同，暴露的是 codebuddy 特有行为
+- 同会话 opus/haiku 走**其他聚合池**（openrouter）**正常**——池成员不同，暴露的是 codebuddy 特有行为
 - 直连 8084 发**同样的多轮对话**也 content_filter → 排除聚合网关 / 路由 / 翻译转发环节
 
 #### 根因定位（二分 + 反证法排除链）
@@ -426,7 +426,6 @@ EOF
 
 #### 同类风险检查（写码必读）
 
-- `server.py` `_handle_target_request` 的 `cleanQclawBody` 分支会给 QClaw 注入 `messages[0] role:"system"`——**仅 QClaw 路径**，QClaw 上游无此问题，**不要**为统一而删改
 - 客户端（opencode 等）**直连 8084** 时若自己把 system 放 `messages[0]`，同样会触发——透传链路不改体，无法拦截；已知规避：走 8081（翻译层已把 system 提顶）
 - 未来新增 codebuddy 相关 body 构造逻辑时，**一律把 system 放顶层字段**，勿回退到 messages[0]
 

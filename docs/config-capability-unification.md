@@ -28,7 +28,7 @@ claude-code-proxy（FastAPI 多端口 LLM 代理，server.py 单文件 ~10500 �
 2. **渲染管线割裂（次要但代价高）**：三套独立 HTML 拼装函数（`buildModelsEditorHtml` / `buildAggConfigHtml` / `_model_details_html`），交互词汇不统一（`mm-add-btn` / `mrow-add-btn` / `agg-add-row` 并存），**直接导致 Bug 1**（`querySelector('.mm-add-btn')` 撞名取错锚点，已修复于 588e83b）。
 3. **校验双写（潜伏债）**：前端 JS 手写校验 + 后端 `validate_targets` 再写一遍，规则漂移。
 4. **数据源不统一（监控混乱之源）**：8081 卡片 = `_anthropic_port_models()` 动态生成；聚合卡片 = `AggregatorEngine.get_stats()`；target 卡片 = `t["models"]`。同一屏三个"模型"区块语义不同。
-5. **模型列表来源碎片化**：copilot/free/paid 有标准 `/models`；qclaw 本地返回；trae-work 走私有 `get_detail_param`；codebuddy 无通道——"模型列表"四种实现。
+5. **模型列表来源碎片化**：copilot/free/paid 有标准 `/models`；trae-work 走私有 `get_detail_param`；codebuddy 无通道——"模型列表"三种实现。
 
 ---
 
@@ -54,14 +54,13 @@ ModelRegistry
 ```
 
 - `capabilities` 收敛"模型列表来源碎片化"：抽象为**单一接口**
-  `modelsSource ∈ upstream | local | private | none`，从 targets.json 的 `hasModels` + `handler` 派生，
+  `modelsSource ∈ upstream | private | none`，从 targets.json 的 `hasModels` + `handler` 派生，
   经 `/api/targets` 一并返回，前端不再各自判断。
 
 **统一模型获取接口**（服务端）：
 ```
 async def _get_target_models(label) -> { models, source, error }
    source = upstream  → GET /models（copilot/free/paid，httpx 直取）
-   source = local     → 返回 t.models[] 配置（qclaw）
    source = private   → 走 trae-work 的 get_detail_param（TTL 缓存）
    source = none      → 返回空 + 前端降级提示（codebuddy）
 ```

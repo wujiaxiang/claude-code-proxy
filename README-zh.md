@@ -15,7 +15,6 @@
 | 8082 | copilot-enterprise | crack | copilot | OpenAI（GHE 企业版，收费） |
 | 8083 | copilot | crack | copilot | OpenAI（个人版） |
 | 8084 | codebuddy | crack | passthrough | OpenAI |
-| 8085 | qclaw | crack | qclaw | OpenAI |
 | 8086 | trae-work | crack | trae-work | OpenAI（签到/额度/续期） |
 | 8090 | openrouter | free | passthrough | OpenAI |
 | 8091 | nvidia | free | passthrough | OpenAI |
@@ -155,7 +154,6 @@ Claude Code / Cline
   --OpenAI 格式--> :8082 copilot-enterprise  -> httpx（部分模型走 Responses API 桥接）
                    :8083 copilot             -> httpx（同上，个人版账号）
                    :8084 codebuddy           -> httpx + body 清洗 / SSE 规范化 / 非流式聚合
-                   :8085 qclaw               -> httpx + body 白名单清洗 + Key 自动解密
                    :8086 trae-work           -> OpenAI <-> llm_utils_chat 协议转换
                    :8092 gemini              -> OpenAI <-> Gemini generateContent 原生转换
                    :8090/8091/8093/8094      -> httpx 透传（客户端自带 key）
@@ -166,10 +164,3 @@ Claude Code / Cline
 > **注：** 8081 只有这一条路径。按 provider 分流 + LiteLLM 翻译的 legacy 单端口模式已彻底删除，legacy `/v1/chat/completions` 端点也一并移除。`/v1/messages/count_tokens` 改用 tiktoken 本地估算，不再经任何翻译层。
 
 完整配置参考 `targets.json`（顶层 `server` 段为运行配置，`targets` 数组为 Target 定义）与 `secrets.json`（私密凭据），schema 见 [docs/architecture.md](docs/architecture.md)
-
----
-
-
-## QClaw 上游直连方案
-
-🔗 详细 QClaw 方案（三层架构 / API Key 解密链路 / 三条铁律 / 排查指南 / 关键文件）见 [docs/qclaw.md](docs/qclaw.md)；19000 网关逆向结论见 [QCLAW_19000_GATEWAY_REVERSE.md](QCLAW_19000_GATEWAY_REVERSE.md)。

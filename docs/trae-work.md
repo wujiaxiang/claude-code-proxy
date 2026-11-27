@@ -498,7 +498,6 @@ python crack_traework.py --import-json FILE   # 从 JSON 文件/粘贴内容导�
 CRACK_STATUS_HANDLERS = {
     "trae-work": trae_status,
     # "codebuddy": codebuddy_status,   # TODO: 待实现
-    # "qclaw":     qclaw_status,       # TODO: 待实现
 }
 ```
 
@@ -508,7 +507,7 @@ CRACK_STATUS_HANDLERS = {
 2. 从 secrets 读取 `<label 的 _ 形式>_token` / `<...>_refresh_token`，缺失则返回 `configured: false`
 3. 调用对应 handler，返回额度 / 签到 / token 有效期，并附带 `supported: true, configured: true`
 
-**扩展点**：未来 codebuddy / qclaw 的签到 / 额度 / 状态查询，只需实现一个
+**扩展点**：未来 codebuddy 的签到 / 额度 / 状态查询，只需实现一个
 `xxx_status(token, refresh) -> dict` 函数并在注册表登记即可，dashboard 自动展示。
 CodeBuddy Pro 用户每日 +100 credits 的签到可仿照 trae-work 模式接入。
 
@@ -557,7 +556,7 @@ setsid .venv/bin/python server.py > /tmp/proxy.log 2>&1 < /dev/null &
 
 # 端口对照
 # 8081=dashboard/FastAPI  8082=copilot  8084=codebuddy
-# 8085=qclaw  8086=trae-work  8090-8094=free/paid
+# 8086=trae-work  8090-8094=free/paid
 ```
 
 ### 10.3 CDP 抓包方法（曾用）
