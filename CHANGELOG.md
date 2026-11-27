@@ -2,7 +2,32 @@
 
 ## [Unreleased]
 
+### Added
+- **MiniMax Token Plan 套餐额度查询（Dashboard）**：新增 `gateways/minimax_quota.py`（官方 `GET /v1/token_plan/remains` 解析）+ `dashboard/api_minimax.py`（`GET /api/targets/minimax-tokenplan/quota`），在 `minimax-tokenplan` 卡片内按需展示 5 小时窗口与周窗口的**剩余**比例、进度条与重置时间；订阅 Key 只在服务端从 `secrets.json` 读取，不下发浏览器。
+  - **百分比语义是"剩余"不是"已用"**：官方字段为 `current_interval_remaining_percent` / `current_weekly_remaining_percent`，官方 CLI（`MiniMax-AI/cli`）也渲染成"剩余 / Left"。展示文案统一带「剩余」前缀，避免误读。
+  - **周额度可能 > 100%**：官方对周窗口下发 `weekly_boost_permille`（本机 1500 = 1.5× 加成），CLI 的做法是 `base% × boost`，显示上限 200%。界面同时给出加成倍率与基础百分比（如"剩余 136.5% · 含 1.5× 加成（基础 91%）"），避免看成 bug。
+  - **绝对用量不是没做，是官方没给**：时间窗口套餐（M Plan / Token Plan）下 `current_*_total_count` 与 `current_*_usage_count` 恒为 0，即"无绝对量"而非"用量为 0"；界面在计数缺失时显式说明，不显示假数字。按次数计量的套餐则照常显示"已用 X / Y"。
+  - **M Plan 只有 5 小时与周两个额度窗口，没有月度窗口**（官方 FAQ：两个窗口均从首次使用起计时，5 小时 / 7 天，额度不跨计费周期结转）。月付/年付是订阅计费周期，不是额度窗口。
+  - **视频模型只受周窗口约束**（官方 FAQ + Go 档不含视频模型）：video 行仅显示周额度；不在套餐内时显示文字状态而非空面板。
+  - **测试**：`test_minimax_quota.py` 7 项（剩余百分比语义、计数缺失/存在两种口径、周加成、无限量与不在套餐内、业务错误、畸形响应、接口不泄露 Key）。
+
+- **CodeBuddy / WorkBuddy 每日签到（Buddy加油站，100 积分/天，2026-10-10）**：`codebuddy_checkin()` 此前用成长计划（growth streak / energy）**代理**当作"签到"上报，`checkedIn` 恒为 `False`、`credits` 塞的是能量余额，dashboard 上显示的"签到"从来不是真签到。补上真实接口后，`crack_daily` 每天 03:00 自动领取，无需人工干预。
+  - **端点**（本机 token 实测）：`POST /v2/billing/meter/checkin-activity-status`（状态）/ `POST /v2/billing/meter/daily-checkin`（领取，每日 100 积分）
+  - **WorkBuddy 与 CodeBuddy 共用用户体系（核心结论）**：同一个 `codebuddy_token` 在 `copilot.tencent.com` / `www.workbuddy.cn` / `www.codebuddy.cn` 三域上直接可调签到接口，**响应完全一致**（uid/积分/连续天数相同）——无需为 WorkBuddy 另存 accessToken。认证只认 `Authorization: Bearer`，`X-User-Id` / `User-Agent` 实测非必需
+  - **新增函数**：`codebuddy_checkin_status()`（纯查询）、`codebuddy_claim_checkin()`（领取，幂等）
+  - **端点回退按 `data.active` 判定，不按 HTTP 状态码**：现行 `checkin-activity-status` 与旧版 `checkin-status` **都返回 200 + `code=0`**，旧端点恒 `active=false` 且数值全 0。社区通用写法"仅 404/405 才回退"会读到死端点并误判"今天没签到"从而重复领取
+  - **重复领取是幂等成功语义**：`HTTP 400 + {"code":10001,"msg":"今天已签到，请明天再来"}` 映射为 `ok=True/already=True`，`crack_daily` 的失败重试不会误判
+  - **`total_credits` 是赛季内累计不是终身余额**：赛季切换 `streak_days` 归 1、`total_credits` 重算，勿跨赛季比较
+  - **签到走独立 base 列表** `CHECKIN_BASE_URLS`（国内三域），与额度用的 `BASE_URLS`（含国际站）分开
+  - **文档**：`docs/codebuddy.md` 新增 §4.5（机制/端点选择坑/幂等语义/赛季边界/调度）+ 已知陷阱 #6~#8
+
 ### Fixed
+- **热重载只更新了内存 `_TARGETS`，请求路径仍用启动时的旧 target 快照（2026-10-30）**：`_vendor_server` 用 `lambda r, w: _handle_target_request(r, w, target)` 闭包捕获启动时的 target dict，而 `_reload_targets()` 是把 `_TARGETS` **整体替换成新对象**、只对端口做增删 diff——已存在端口的 server 永远持有旧快照。后果是状态分裂：dashboard `/api/targets` 显示新配置，请求却按旧配置跑。典型症状：把模型加进 `responsesModels` 后日志已出现 `♻️ 检测到 targets.json 变更`，真实请求仍 400 `not accessible via the /chat/completions endpoint`（上游只支持 `/responses`），**必须重启进程才生效**。修复：`_vendor_server` 改为按 label 每次请求现取当前 target（`next((t for t in _TARGETS if t.get("label") == label), None) or target`），端口增删 diff 逻辑不变。修复后 `responsesModels` / `models` / `secretRef` / `routePrefix` / `normalizeSse` 等行为字段的改动**热重载即生效，无需重启**。教训全文见 [docs/lessons/2026-10-30-hot-reload-closure-snapshot.md](docs/lessons/2026-10-30-hot-reload-closure-snapshot.md)。
+- **MiniMax 额度查询间歇性 502「上游不可达」（2026-10-26）**：两处叠加原因。其一，额度查询原本跑在事件循环上，而 dashboard 的 crack 状态查询（`/api/crack/*/status`）用的是**同步阻塞**上游调用（`httpx.Client`），实测其运行期间一个纯内存的本地接口从 0.02s 涨到 3~5s——循环被阻塞，额度请求被饿死、连超时定时器都没机会触发，最终误报"上游不可达"。修复：额度查询改为在 worker 线程内用独立同步客户端执行（`anyio.to_thread.run_sync`），不再与事件循环争用。其二，新建客户端到 `api.minimaxi.com` 的 TLS 握手在本机要 3~5s，而 connect 超时只给了 5s，首次点击必然踩线失败。修复：改用进程内复用的专用客户端（握手只付一次，后续请求约 0.1s）并放宽 connect 超时到 10s。验证：并发压 8 次 crack 状态查询时额度查询 5/5 全部 200（此前同样条件必 502）。
+- **`daily_codebuddy` 成长任务领取恒打 ✅（掩盖真实失败）**：领取未完成的任务时服务端返回 HTTP 400 `task not completed`（正常拒绝），旧代码无论成功失败都记 `✅ ... 领取任务`，整条签到链路出问题时无法从日志发现。现按 `code` 如实标 `✅`/`⚠️`，且 `claimed` 只统计真正成功的数量。
+- **CodeBuddy 额度查询全线 403 导致 dashboard 额度区报错（2026-10-14）**：`/billing/meter/get-user-resource` 缺失 `User-Agent` 头时返回 `403 code=10085 请求不合法`。签到/账号/成长类端点裸 Bearer 可通，唯独额度类要求 UA，故此前 `_call()` 只发 `Authorization` 时额度查询必然失败。修复：`_call()` 统一带 `User-Agent: WorkBuddy`（已逐个实测其余端点带 UA 仍返回 200，无副作用）。修复后 11 个资源包全部正常返回、0 错误。
+- **CodeBuddy 额度数字口径混用，显示出自相矛盾的结果（2026-10-14）**：`codebuddy_quota()` 的 `limit`/`remain` 取终身字段 `CapacitySize`/`CapacityRemain`，`used` 却取本周期字段 `CycleCapacityUsed`，导致 dashboard 渲染出"256 / 500（剩 500）"——已用量大于剩余量。根因是上游每个资源包下发两套口径：终身累计 vs 当前计费周期。修复：三者统一取 Cycle*（与 `cycleStart`/`expireAt` 同口径，也正是 dashboard 算"使用速度 / 约 N 天耗尽"所需），优先 `*Precise` 浮点变体，缺省回落终身字段。同时把上游按**字符串**下发的数字转成真数值并抹掉浮点毛刺（`256.40999988` → `256.41`），保证 `used + remain == limit`（11/11 项校验通过）。
+- **`_call()` 失败时只报最后一个 base 的错误，掩盖真实原因（2026-10-14）**：`last_err` 被每次尝试覆写，于是"国际站 `www.codebuddy.ai` 超时"把国内站 `copilot.tencent.com` 的 `403 code=10085`（缺 UA 的真因）整个盖掉，排查时被误导成网络问题。修复：汇总每个 base 的失败原因一起抛出。
 - **聚合网关熔断探测超时过短导致熔断永远无法自动恢复（2026-08-25）**：`_aggregator_prober` 探测请求超时仅 5s，而 nous（8087）等上游连"模型不存在"的 404 快速失败响应都会偶发慢到 7s+，导致探测反复超时失败 → `record_probe_result` 重置 `tripped_at` → 每 300s 重试再失败，熔断陷入死循环无法自愈（实测 8087 因 `400_client_error` 熔断后连续两轮探测窗口均未恢复）。修复：探测超时 `5s → 15s`；同时补上探测结果日志（原失败路径纯静默 `except: ok=False`，排障只能靠猜），成功打 `probe port {port}: ok, breaker cleared`，失败打 `[aggregator] probe port {port} failed: <异常类型>`。附带说明：重启服务会清空全部内存态（熔断/统计/会话粘性），本次借助重启即时解除了 8087 存量熔断。
 - **所有直连网关（handler=passthrough）必须配置 secretRef 字段（2026-08-18）**：修复直连网关（open-go、deepseek、openrouter、nvidia）因缺少 secretRef 字段导致代理无法自动注入 API 密钥的问题。根因：`_handler_prepare_headers` 函数对 free/paid 无 secretRef 的端口优先使用客户端传入的 Authorization，只有客户端未传时才用 secrets.json 兜底；但客户端通常传入 dummy 密钥，导致上游服务返回 401。修复：为所有直连网关添加 secretRef 和 apikeyEnv 字段，确保代理始终注入真实密钥。规范：**所有直连网关（无论分类 free/paid/crack）都必须配置 secretRef 字段**，详见 `docs/architecture.md` §直连网关凭据注入规范。
   - **测试结果**：修复后所有直连网关和聚合网关虚拟模型均正常工作。探针测试显示：
@@ -14,7 +39,6 @@
     - 熔断状态：无熔断端口，所有端口正常工作
     - 会话粘性：命中率 91.7%（12 次查找，11 次命中）
 
-### Added
 - **Messages Protocol Passthrough 架构升级（2026-08-17，Hyperplan 设计+实施）**：基于对抗性多代理规划（5 成员 3 轮交叉攻击），完成 10 个任务的增量修复，覆盖 reasoning_content echo bug、auth injection、SSRF 防护、字段白名单、能力门控、错误标准化、流式守护、完整测试套件和安全审查。详见 `docs/architecture-messages-passthrough.md` §10。
   - **核心决策**：保持 passthrough "薄"（字节流+header 策略+最小验证），三态 fail 策略（安全字段 fail-closed / 未知字段 fail-open / 语义字段 capability-driven），不合并 convert 模块
   - **关键修复**：
@@ -29,7 +53,6 @@
   - **测试**：48 个新测试，110 个全量通过
   - **文档**：`docs/architecture-messages-passthrough.md` 添加实施结果、踩坑记录、commit 策略
 
-### Added
 - **Nous Portal 网关（8096，crack/passthrough，2026-08-11）**：直连 [Nous Portal](https://portal.nousresearch.com)（Hermes 模型订阅网关）免费 tier 的 `:free` 模型（实测 5 个：`poolside/laguna-s-2.1:free` / `poolside/laguna-xs-2.1:free` / `tencent/hy3:free` / `stepfun/step-3.7-flash:free` / `upstage/solar-pro4:free`），上游 `inference-api.nousresearch.com/v1`（OpenAI 兼容）。
   - **凭据设计（区别于其他 crack 网关）**：OAuth token 生命周期完全由 **hermes 容器**（`nousresearch/hermes-agent`，auth.json 挂载于宿主机 `/data/docker/hermes/data/auth.json`）负责（登录/刷新/回写），**auth.json 的唯一写入者 = hermes 进程（hermes 用户）**——`gateways/nous.py` 只做**只读同步**（60s 周期只读 auth.json → access_token 有效且变化才写 secrets.json 的 `nous_access_token`/`nous_expires_at`；快过期/缺失/revoke 仅告警），**代理永不触发刷新**，请求时由 crack 类通用注入逻辑加 Bearer。
   - **新文件**：`gateways/nous.py`（只读同步器 + 后台循环）、`crack_nous.py`（只读凭据提取 CLI）、`docs/nous.md`；server.py lifespan 注册 `nous_sync_loop` + 启动同步一次
