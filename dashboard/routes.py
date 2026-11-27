@@ -69,6 +69,8 @@ from dashboard import (
     api_secrets,
     api_crack,
     api_config,
+    api_codebuddy_acp,
+    api_minimax,
     frontend,
 )
 

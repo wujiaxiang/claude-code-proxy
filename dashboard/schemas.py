@@ -47,3 +47,26 @@ class SecretBulkUpdate(BaseModel):
     data: Dict[str, str] = Field(default_factory=dict)
 
 
+
+
+class CodebuddyAcpTier(BaseModel):
+    """CodeBuddy ACP 单档位：默认免费模型 + 收费降级模型。"""
+    default_model: str = ""
+    fallback_model: str = ""
+
+
+class CodebuddyAcpConfigUpdate(BaseModel):
+    """CodeBuddy ACP 模型档位配置（两档：pro=能力/大任务，flash=速度/简单任务）+ 执行 agent。"""
+    pro: CodebuddyAcpTier
+    flash: CodebuddyAcpTier
+    agent: Optional["CodebuddyAcpAgent"] = None
+
+
+class CodebuddyAcpAgent(BaseModel):
+    """CodeBuddy ACP 外包执行 agent（--agents 内联定义 + --agent 指定为主 agent）。"""
+    name: str = "outsourcer"
+    enabled: bool = True
+    prompt: str = ""
+
+
+# CodebuddyAcpConfigUpdate 扩展 agent 段（Optional 保持向后兼容）

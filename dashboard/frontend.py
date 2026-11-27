@@ -337,6 +337,7 @@ DASHBOARD_STYLE = """
   .agg-mem-port { width: 180px; flex-shrink: 0; }
   .agg-mem-model { flex: 1; min-width: 200px; }
   .agg-mem-weight { width: 84px; flex-shrink: 0; }
+  .agg-mem-variant { width: 104px; flex-shrink: 0; }
   .agg-add-row { margin: 6px 0 10px 0; }
   .agg-vm-retries { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
   .agg-vm-retries .agg-field { flex: 1; min-width: 140px; }
@@ -421,6 +422,21 @@ DASHBOARD_STYLE = """
   .cs-qrow { display: flex; justify-content: space-between; gap: 8px; color: #b6bfd4; }
   .cs-qrow .qname { color: #8b93a7; }
   .cs-qrow .qexp { color: #6b7280; font-size: 11px; }
+  .mm-quota { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #262a3a; }
+  .mm-quota-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; color: #c9d1e3; font-weight: 600; }
+  .mm-quota-refresh { margin-left: auto; background: transparent; color: #c2cbdc; border: 1px solid rgba(148,163,184,0.28); border-radius: var(--radius-sm); padding: 4px 9px; cursor: pointer; font: inherit; font-size: 11px; }
+  .mm-quota-refresh:hover { border-color: rgba(34,211,238,0.5); color: var(--brand-cyan); }
+  .mm-quota-refresh:focus-visible { outline: 2px solid var(--brand-cyan); outline-offset: 2px; }
+  .mm-quota-refresh:disabled { opacity: 0.55; cursor: wait; }
+  .mm-quota-model { color: #7dd3fc; font-weight: 600; margin: 5px 0 2px; }
+  .mm-quota-window { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 8px; color: #b6bfd4; padding: 3px 0; }
+  .mm-quota-window .mm-label { color: #8b93a7; }
+  .mm-quota-track { height: 6px; min-width: 48px; overflow: hidden; border-radius: 999px; background: rgba(148,163,184,0.14); }
+  .mm-quota-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #22d3ee, #3b82f6); }
+  .mm-quota-value { min-width: 84px; text-align: right; color: #e0e5ef; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .mm-quota-reset { grid-column: 2 / 4; color: #6b7280; font-size: 11px; text-align: right; }
+  .mm-quota-hint { color: #6b7280; font-size: 11px; line-height: 1.55; margin-top: 6px; }
+  .mm-quota-error { color: var(--danger); }
 
   /* ── 8080 聚合卡：虚拟模型/会话/熔断状态展示 ── */
   .agg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; flex-shrink: 0; }
@@ -1397,6 +1413,15 @@ async def dashboard():
                 f'  <div class="cs-loading">状态加载中…</div>'
                 f'</div>'
             )
+        elif t.get("label") == "minimax-tokenplan":
+            crack_status_html = (
+                f'<div class="crack-status mm-quota-card" id="mq-{port}" data-label="{esc_label}">'
+                f'  <div class="mm-quota-head"><span>套餐额度</span>'
+                f'    <button class="mm-quota-refresh" type="button" '
+                f'      onclick="loadMiniMaxQuota(\'{esc_label}\', this)">查询额度</button>'
+                f'  </div><div class="cs-loading" aria-live="polite">点击查询当前套餐额度</div>'
+                f'</div>'
+            )
         if is_crack:
             # crack 类：统一凭据弹窗（schema 驱动），无内联 password 输入
             token_edit = (
@@ -1544,6 +1569,7 @@ async def dashboard():
         <button class="ov-btn" onclick="document.getElementById('import-file-input').click()">📥 导入配置</button>
         <input type="file" id="import-file-input" accept=".json,application/json" style="display:none" onchange="importConfigFile(this)">
         <button class="ov-btn" onclick="doReload()">♻️ 重载配置</button>
+        <button class="ov-btn" onclick="openCbAcpConfigEditor()">🤖 CB 模型档位</button>
         <button class="ov-btn ov-btn-primary" onclick="location.reload()">🔄 刷新状态</button>
       </div>
     </div>
@@ -1605,6 +1631,22 @@ async def dashboard():
         <span class="modal-msg" id="agg-modal-msg"></span>
         <button class="modal-btn" onclick="closeAggConfigEditor()">取消</button>
         <button class="modal-btn modal-btn-primary" onclick="saveAggConfig(this)">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CodeBuddy ACP 模型档位配置 modal -->
+  <div class="modal-overlay" id="cbacp-modal" role="dialog" aria-modal="true" aria-label="CodeBuddy ACP 模型档位配置">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="cbacp-modal-title">CodeBuddy ACP 模型档位</h3>
+        <button class="modal-close" onclick="closeCbAcpConfigEditor()" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body" id="cbacp-modal-body"></div>
+      <div class="modal-foot">
+        <span class="modal-msg" id="cbacp-modal-msg"></span>
+        <button class="modal-btn" onclick="closeCbAcpConfigEditor()">取消</button>
+        <button class="modal-btn modal-btn-primary" onclick="saveCbAcpConfig(this)">保存</button>
       </div>
     </div>
   </div>
@@ -2235,12 +2277,27 @@ function onAggModelChange(selEl) {{
   // 保留钩子：未来可扩展 agg:xxx 模型的特殊处理
 }}
 
-function aggPoolMemberRow(port, model, weight, poolKey, vmid, index) {{
+function aggVariantSelectHtml(value, dataPath) {{
+  // 思考等级：空 = default（聚合层不干预，保留客户端自选等级）；其余强制下发给该成员。
+  var opts = [['', 'default'], ['none', 'none'], ['minimal', 'minimal'], ['low', 'low'],
+              ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max']];
+  var cur = value ? escHtml(String(value)) : '';
+  var html = '<select class="agg-input agg-mem-variant"' + (dataPath ? ' data-path="' + escHtml(dataPath) + '"' : '') +
+    ' aria-label="思考等级" title="思考等级：default=不干预（用客户端自带值）">';
+  opts.forEach(function(o) {{
+    var sel = (o[0] === cur || (!cur && o[0] === '')) ? ' selected' : '';
+    html += '<option value="' + o[0] + '"' + sel + '>' + o[1] + '</option>';
+  }});
+  return html + '</select>';
+}}
+
+function aggPoolMemberRow(port, model, weight, poolKey, vmid, index, variant) {{
   var w = (weight === undefined || weight === null) ? '' : escHtml(String(weight));
   var prefix = vmid ? 'virtualModels.' + vmid + '.' + (poolKey === 'default' ? 'defaultPool' : 'fallbackPool') + '[' + index + ']' : '';
   return '<div class="agg-pool-row">' +
     aggPortSelectHtml(port, prefix ? prefix + '.port' : '') +
     aggModelSelectHtml(port, model, prefix ? prefix + '.model' : '') +
+    aggVariantSelectHtml(variant, prefix ? prefix + '.variant' : '') +
     '<input type="number" class="agg-input agg-mem-weight"' + (prefix ? ' data-path="' + escHtml(prefix + '.weight') + '"' : '') + ' value="' + w + '" placeholder="权重" aria-label="权重">' +
     '<button class="mm-del" onclick="removeAggPoolMember(this)" title="删除成员">×</button>' +
     '</div>';
@@ -2259,12 +2316,12 @@ function aggVmBlock(id, vm) {{
     '</div>';
   html += '<div class="agg-pool" data-pool="default">' +
     '<div class="agg-pool-title">默认池 defaultPool</div>';
-  if (d.length) {{ d.forEach(function(mem, i) {{ html += aggPoolMemberRow(mem.port, mem.model, mem.weight, 'default', id, i); }}); }}
+  if (d.length) {{ d.forEach(function(mem, i) {{ html += aggPoolMemberRow(mem.port, mem.model, mem.weight, 'default', id, i, mem.variant); }}); }}
   else {{ html += aggPoolMemberRow('', '', '', 'default', id, 0); }}
   html += '<div class="agg-add-row"><button class="mm-add-btn" onclick="addAggPoolMember(this, &quot;default&quot;)">+ 添加成员</button></div></div>';
   html += '<div class="agg-pool" data-pool="fallback">' +
     '<div class="agg-pool-title">降级池 fallbackPool</div>';
-  if (f.length) {{ f.forEach(function(mem, i) {{ html += aggPoolMemberRow(mem.port, mem.model, mem.weight, 'fallback', id, i); }}); }}
+  if (f.length) {{ f.forEach(function(mem, i) {{ html += aggPoolMemberRow(mem.port, mem.model, mem.weight, 'fallback', id, i, mem.variant); }}); }}
   html += '<div class="agg-add-row"><button class="mm-add-btn" onclick="addAggPoolMember(this, &quot;fallback&quot;)">+ 添加降级成员</button></div></div>';
   html += '<div class="agg-vm-retries">' +
     '<label class="agg-field">' +
@@ -2380,9 +2437,11 @@ function syncAggPaths(body) {{
         var port = row.querySelector('.agg-mem-port');
         var model = row.querySelector('.agg-mem-model');
         var weight = row.querySelector('.agg-mem-weight');
+        var variant = row.querySelector('.agg-mem-variant');
         if (port) port.dataset.path = prefix + '.port';
         if (model) model.dataset.path = prefix + '.model';
         if (weight) weight.dataset.path = prefix + '.weight';
+        if (variant) variant.dataset.path = prefix + '.variant';
       }});
     }});
     var dr = vm.querySelector('.agg-vm-dr');
@@ -2433,10 +2492,12 @@ async function saveAggConfig(btn) {{
             var portEl = row.querySelector('.agg-mem-port');
             var modelEl = row.querySelector('.agg-mem-model');
             var wEl = row.querySelector('.agg-mem-weight');
+            var vEl = row.querySelector('.agg-mem-variant');
                     var port = (portEl ? portEl.value : '').trim();
             var model = (modelEl ? modelEl.value : '').trim();
             var w = (wEl ? wEl.value : '').trim();
-            if (!port && !model && !w) return;  // 空行忽略
+            var variant = (vEl ? vEl.value : '').trim();
+            if (!port && !model && !w && !variant) return;  // 空行忽略
             if (port === '' || isNaN(Number(port)) || Number(port) < 0) {{
               mmMsg(msg, 'err', '⚠️ 虚拟模型 ' + vid + ' 的成员端口必须为非负整数');
               bad = true; return;
@@ -2454,6 +2515,10 @@ async function saveAggConfig(btn) {{
                 bad = true; return;
               }}
               mem.weight = wn;
+            }}
+            // 思考等级：default（空）时不写 variant 键，聚合层保持不干预
+            if (variant !== '') {{
+              mem.variant = variant;
             }}
             list.push(mem);
           }});
@@ -2526,6 +2591,214 @@ function closeAggConfigEditor() {{
 // 点击遮罩关闭聚合配置弹框
 (function() {{
   var overlay = document.getElementById('agg-modal');
+  if (overlay) {{
+    overlay.addEventListener('click', function(e) {{
+      if (e.target === overlay) overlay.classList.remove('open');
+    }});
+  }}
+}})();
+
+
+// ── CodeBuddy ACP 模型档位配置（两档 pro/flash × 默认免费模型/收费降级模型）──
+function closeCbAcpConfigEditor() {{
+  var overlay = document.getElementById('cbacp-modal');
+  if (overlay) overlay.classList.remove('open');
+}}
+
+function cbacpRefreshCatalog(btn) {{
+  var msg = document.getElementById('cbacp-refresh-msg');
+  if (msg) msg.textContent = '刷新中（跑一次轻量 CLI，20-60s）...';
+  if (btn) btn.disabled = true;
+  fetch('/api/codebuddy-acp/config?refresh=true')
+    .then(function(r) {{ return r.json(); }})
+    .then(function() {{
+      if (msg) msg.textContent = '✅ 已刷新';
+      if (btn) btn.disabled = false;
+      openCbAcpConfigEditor();  // 重开弹框（用新数据重渲染）
+    }})
+    .catch(function(e) {{
+      if (msg) msg.textContent = '❌ 刷新失败: ' + e;
+      if (btn) btn.disabled = false;
+    }});
+}}
+
+function cbacpModelSelect(id, models, current) {{
+  var opts = [];
+  var inPool = false;
+  (models || []).forEach(function(m) {{
+    if (m.id === current) inPool = true;
+    var rate = (m.credits === 0 || m.credits === '0.0' || m.credits === '0') ? '0' : m.credits;
+    var tag = (m.billing === 'free')
+      ? '✅免费'
+      : (m.credits !== null && m.credits !== undefined && rate !== undefined && rate !== 'null'
+        ? '⚠️收费 x' + rate
+        : '⚠️收费');
+    var sel = (m.id === current) ? ' selected' : '';
+    opts.push('<option value="' + m.id + '"' + sel + '>' + m.id + ' — ' + tag + ' · ' + (m.name || '') + '</option>');
+  }});
+  if (current && !inPool) {{
+    opts.unshift('<option value="' + current + '" selected>' + current + ' — (自定义，不在模型池)</option>');
+  }}
+  return '<select class="agg-num-input" id="' + id + '" style="width:100%;padding:6px">' + opts.join('') + '</select>';
+}}
+
+function cbacpQuotaHtml(st) {{
+  var lines = [];
+  var accounts = (st && Array.isArray(st.accounts) && st.accounts.length) ? st.accounts : [st || {{}}];
+  accounts.forEach(function(account) {{
+    var slot = account.slot ? ' #' + account.slot : '';
+    var name = account.account && account.account !== '—' ? escHtml(account.account) : 'CodeBuddy' + slot;
+    var packs = account.quota || [];
+    if (account.error) {{
+      lines.push('<b>' + name + '</b> 额度查询失败: ' + escHtml(String(account.error).slice(0, 160)));
+      return;
+    }}
+    var hasQuota = packs.some(function(p) {{ return !p.error; }});
+    if (accounts.length > 1 && hasQuota) lines.push('<b>' + name + '</b>');
+    packs.filter(function(p) {{ return p.error; }}).forEach(function(p) {{
+      lines.push('<b>' + name + '</b> 额度查询失败: ' + escHtml(String(p.error).slice(0, 160)));
+    }});
+    packs.filter(function(p) {{ return !p.error; }}).forEach(function(p) {{
+      var limit = Number(p.limit) || 0, used = Number(p.used) || 0, remain = (p.remain === undefined || p.remain === null) ? Math.max(limit - used, 0) : Number(p.remain);
+      var unit = p.unit || 'credits';
+      var extra = '';
+      var cs = Date.parse(p.cycleStart || ''), ce = Date.parse(p.expireAt || '');
+      if (!isNaN(cs) && used > 0) {{
+        var days = Math.max((Date.now() - cs) / 86400000, 0.1);
+        var speed = used / days;
+        extra = ' · 使用速度 ' + speed.toFixed(1) + ' ' + unit + '/天';
+        if (!isNaN(ce)) {{
+          var leftDays = Math.max((ce - Date.now()) / 86400000, 0);
+          extra += ' · 周期剩 ' + leftDays.toFixed(0) + ' 天';
+          if (remain > 0 && speed > 0) extra += ' · 按当前速度约 ' + Math.max(Math.round(remain / speed), 0) + ' 天耗尽';
+          else if (remain <= 0) extra += ' · 已耗尽';
+        }}
+      }}
+      lines.push('<b>' + escHtml(p.name || '积分包') + '</b>: ' + used + ' / ' + limit + ' ' + escHtml(unit) + '（剩 ' + remain + '）' + extra);
+    }});
+  }});
+  var ck = (st && st.checkin) || {{}};
+  if (ck.energy !== undefined) {{
+    lines.push('成长体系 energy: <b>' + ck.energy + '</b> · 等级 ' + (ck.level || '-') + ' · 任务 ' + (ck.completedTasks || 0) + '/' + (ck.totalTasks || 0));
+  }}
+  return lines.length ? lines.join('<br>') : '(暂无积分数据)';
+}}
+
+// crack status API 服务端要轮试上游（quota 失败时可达数十秒），绝不能阻塞弹框主渲染：
+// 弹框先秒开（配置 + 下拉），积分区独立异步填充 + 60s 浏览器缓存。
+var _cbacpStatusCache = {{ts: 0, data: null}};
+
+function cbacpFillQuota(st) {{
+  _cbacpStatusCache = {{ts: Date.now(), data: st}};
+  var box = document.getElementById('cbacp-quota-box');
+  if (box) box.innerHTML = cbacpQuotaHtml(st);
+}}
+
+function cbacpLoadQuotaAsync() {{
+  var box = document.getElementById('cbacp-quota-box');
+  if (!box) return;
+  if (_cbacpStatusCache.data && Date.now() - _cbacpStatusCache.ts < 60000) {{
+    box.innerHTML = cbacpQuotaHtml(_cbacpStatusCache.data);
+    return;
+  }}
+  box.innerHTML = '积分状态加载中...（上游查询较慢，可稍后再开）';
+  fetch('/api/crack/codebuddy/status')
+    .then(function(r) {{ return r.json(); }})
+    .then(function(st) {{ cbacpFillQuota(st); }})
+    .catch(function(e) {{
+      box.innerHTML = '⚠️ 积分状态加载失败: ' + e;
+    }});
+}}
+
+function openCbAcpConfigEditor() {{
+  var overlay = document.getElementById('cbacp-modal');
+  var body = document.getElementById('cbacp-modal-body');
+  var msg = document.getElementById('cbacp-modal-msg');
+  if (!overlay || !body) return;
+  msg.textContent = '';
+  overlay.classList.add('open');
+  fetch('/api/codebuddy-acp/config')
+    .then(function(r) {{ return r.json(); }})
+    .then(function(cfg) {{
+      var html = '<div class="no-models" style="text-align:left" id="cbacp-quota-box">积分状态加载中...</div>'
+        + '<div class="no-models" style="text-align:left">'
+        + '<b>费用说明</b>：credits 倍率来自 CLI 本地缓存（每次 CLI 启动自动刷新，与官方下发同步）。'
+        + '倍率 x0.00 = 登录态额度内真免费；倍率 >0 = 按倍率扣积分（收费）。'
+        + '降级=切到收费兜底模型重试，仅在额度耗尽时发生。'
+        + '<br>保存后 MCP server 热读生效（≤2s），无需重启任何进程。'
+        + '<br><button class="ov-btn" onclick="cbacpRefreshCatalog(this)" style="margin-top:6px">🔄 拉取最新费率</button>'
+        + '<span id="cbacp-refresh-msg"></span></div>';
+      [['pro', 'pro — 能力档（大任务/重构/复杂逻辑）'], ['flash', 'flash — 速度档（简单任务/单文件/跑测试）']]
+        .forEach(function(p) {{
+          var key = p[0], label = p[1];
+          var t = cfg[key] || {{}};
+          html += '<div class="agg-section"><div class="agg-section-title">' + label + '</div><div class="agg-fields">'
+            + '<label style="display:flex;flex-direction:column;gap:4px">默认免费模型'
+            + cbacpModelSelect('cbacp-' + key + '-default', cfg.models, t.default_model || '')
+            + '</label>'
+            + '<label style="display:flex;flex-direction:column;gap:4px">收费降级模型（额度耗尽时启用）'
+            + cbacpModelSelect('cbacp-' + key + '-fallback', cfg.models, t.fallback_model || '')
+            + '</label>'
+            + '</div></div>';
+        }});
+      var ag = cfg.agent || {{}};
+      html += '<div class="agg-section"><div class="agg-section-title">执行 Agent（系统提示词）</div>'
+        + '<div class="agg-fields" style="flex-direction:column">'
+        + '<label style="display:flex;flex-direction:column;gap:4px">agent 名'
+        + '<input class="agg-num-input" id="cbacp-agent-name" value="' + (ag.name || 'outsourcer') + '" placeholder="outsourcer">'
+        + '</label>'
+        + '<label style="display:flex;flex-direction:column;gap:4px">系统提示词（控制 codebuddy 干活行为；daemon 拉起时经 --agents 内联注入 + --agent 指定为主 agent）'
+        + '<textarea class="agg-num-input" id="cbacp-agent-prompt" rows="8" style="width:100%;font-family:inherit">' + ((ag.prompt || '') + '').replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</textarea>'
+        + '</label>'
+        + '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cbacp-agent-enabled"' + (ag.enabled !== false ? ' checked' : '') + '> 启用该 agent（关闭则用 daemon 默认 agent）</label>'
+        + '</div></div>';
+      if (cfg.warning) html += '<div class="no-models">⚠️ ' + cfg.warning + '</div>';
+      if (cfg.updatedAt) html += '<div class="no-models">上次保存: ' + cfg.updatedAt + '</div>';
+      body.innerHTML = html;
+      cbacpLoadQuotaAsync();  // 积分区不阻塞：主渲染完成后独立填充
+    }})
+    .catch(function(e) {{
+      body.innerHTML = '<div class="no-models">加载异常: ' + e + '</div>';
+    }});
+}}
+
+async function saveCbAcpConfig(btn) {{
+  var msg = document.getElementById('cbacp-modal-msg');
+  var payload = {{}};
+  ['pro', 'flash'].forEach(function(key) {{
+    payload[key] = {{
+      default_model: (document.getElementById('cbacp-' + key + '-default') || {{}}).value || '',
+      fallback_model: (document.getElementById('cbacp-' + key + '-fallback') || {{}}).value || ''
+    }};
+  }});
+  var agName = (document.getElementById('cbacp-agent-name') || {{}}).value || 'outsourcer';
+  var agPrompt = (document.getElementById('cbacp-agent-prompt') || {{}}).value || '';
+  var agEnabled = !!(document.getElementById('cbacp-agent-enabled') || {{}}).checked;
+  payload.agent = {{name: agName, enabled: agEnabled, prompt: agPrompt}};
+  btn.disabled = true; btn.textContent = '保存中...';
+  try {{
+    var resp = await fetch('/api/codebuddy-acp/config', {{
+      method: 'PUT',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify(payload)
+    }});
+    var r = await resp.json();
+    if (resp.ok) {{
+      mmMsg(msg, 'ok', '✅ 已保存，MCP server 热读生效（≤2s）');
+      setTimeout(function() {{ closeCbAcpConfigEditor(); }}, 1000);
+    }} else {{
+      mmMsg(msg, 'err', '❌ 保存失败: ' + (r.detail || JSON.stringify(r)));
+    }}
+  }} catch (e) {{
+    mmMsg(msg, 'err', '❌ 保存异常: ' + e);
+  }} finally {{
+    btn.disabled = false; btn.textContent = '保存';
+  }}
+}}
+
+// 点击遮罩关闭 CodeBuddy ACP 档位弹框
+(function() {{
+  var overlay = document.getElementById('cbacp-modal');
   if (overlay) {{
     overlay.addEventListener('click', function(e) {{
       if (e.target === overlay) overlay.classList.remove('open');
@@ -2856,6 +3129,44 @@ async function submitCredential() {{
 }}
 
 // ── 破解网关：额度/签到状态加载 ──
+function renderAccountHTML(r, label) {{
+  var caps = r.capabilities || {{}};
+  var account = r.account || '—';
+  var slotLabel = r.slot ? (' #' + r.slot) : '';
+  var title = (r.displayName || label) + ' · ' + account + slotLabel;
+  var html = '<div class="cs-head">' + title + '</div>';
+  if (caps.hasCheckin && r.checkin) {{
+    var c = r.checkin;
+    var ciText = c.checkedIn
+      ? '✅ 已签' + (c.credits ? ' (+' + c.credits + ')' : '')
+      : '⚠️ 未签';
+    var ciClass = c.checkedIn ? 'cs-checkin-ok' : 'cs-checkin-no';
+    html += '<div class="cs-row"><span class="k">签到</span>' +
+      '<span class="' + ciClass + '">' + ciText + '</span></div>';
+  }}
+  if (r.refresh && r.refresh.tokenExpireAt) {{
+    var exp = r.refresh.tokenExpireAt.replace('T', ' ').slice(0, 16);
+    html += '<div class="cs-row"><span class="k">token 到期</span><span>' + exp + '</span></div>';
+  }}
+  if (caps.hasCheckin || caps.hasRefresh) {{
+    var last = r.lastDailyRun ? r.lastDailyRun.replace('T', ' ').slice(0, 16) : '';
+    html += '<div class="cs-row"><span class="k">最后定时刷新</span>' +
+      (last ? '<span>' + last + '</span>' : '<span class="cs-never">尚未运行</span>') + '</div>';
+  }}
+  if (r.quota && r.quota.length) {{
+    html += '<div class="cs-quota">';
+    r.quota.forEach(function(q) {{
+      if (q.error) {{ html += '<div class="cs-err">' + q.error + '</div>'; return; }}
+      var limit = (q.limit === undefined || q.limit === null) ? '∞' : q.limit;
+      var exp = q.expireAt ? (' · ' + q.expireAt.replace('T', ' ').slice(0, 10)) : '';
+      html += '<div class="cs-qrow"><span class="qname">' + q.name + '</span>' +
+        '<span>' + q.used + ' / ' + limit + '<span class="qexp">' + exp + '</span></span></div>';
+    }});
+    html += '</div>';
+  }}
+  return html;
+}}
+
 function loadCrackStatus(label, el) {{
   if (!el || !label) return;
   fetch('/api/crack/' + label + '/status')
@@ -2873,54 +3184,115 @@ function loadCrackStatus(label, el) {{
         el.innerHTML = '<div class="cs-err">状态查询失败: ' + r.error + '</div>';
         return;
       }}
-      var caps = r.capabilities || {{}};
-      var account = r.account || '—';
-      // 标题：网关名 · 账号（让用户知道是哪个账号登录的）
-      var title = (r.displayName || label) + ' · ' + account;
-      var html = '<div class="cs-head">' + title + '</div>';
-      // 签到行（仅该网关有签到机制时显示）
-      if (caps.hasCheckin && r.checkin) {{
-        var c = r.checkin;
-        var ciText = c.checkedIn
-          ? '✅ 已签' + (c.credits ? ' (+' + c.credits + ')' : '')
-          : '⚠️ 未签';
-        var ciClass = c.checkedIn ? 'cs-checkin-ok' : 'cs-checkin-no';
-        html += '<div class="cs-row"><span class="k">签到</span>' +
-          '<span class="' + ciClass + '">' + ciText + '</span></div>';
-      }}
-      // token 到期（有值才显示）
-      if (r.refresh && r.refresh.tokenExpireAt) {{
-        var exp = r.refresh.tokenExpireAt.replace('T', ' ').slice(0, 16);
-        html += '<div class="cs-row"><span class="k">token 到期</span><span>' + exp + '</span></div>';
-      }}
-      // 最后定时刷新（仅需签到/刷 token 的网关显示）
-      if (caps.hasCheckin || caps.hasRefresh) {{
-        var last = r.lastDailyRun ? r.lastDailyRun.replace('T', ' ').slice(0, 16) : '';
-        html += '<div class="cs-row"><span class="k">最后定时刷新</span>' +
-          (last ? '<span>' + last + '</span>' : '<span class="cs-never">尚未运行</span>') + '</div>';
-      }}
-      // 额度明细
-      if (r.quota && r.quota.length) {{
-        html += '<div class="cs-quota">';
-        r.quota.forEach(function(q) {{
-          if (q.error) {{ html += '<div class="cs-err">' + q.error + '</div>'; return; }}
-          var limit = (q.limit === undefined || q.limit === null) ? '∞' : q.limit;
-          var exp = q.expireAt ? (' · ' + q.expireAt.replace('T', ' ').slice(0, 10)) : '';
-          html += '<div class="cs-qrow"><span class="qname">' + q.name + '</span>' +
-            '<span>' + q.used + ' / ' + limit + '<span class="qexp">' + exp + '</span></span></div>';
+      // 多账号支持：如果后端返回 accounts 数组，渲染多个账号
+      if (r.accounts && r.accounts.length > 0) {{
+        var html = '';
+        r.accounts.forEach(function(acct) {{
+          if (acct.error) {{
+            html += '<div class="cs-err">账号 #' + acct.slot + ' 查询失败: ' + acct.error + '</div>';
+            return;
+          }}
+          html += renderAccountHTML(acct, label);
         }});
-        html += '</div>';
+        el.innerHTML = html;
+        return;
       }}
-      el.innerHTML = html;
+      // 单账号（兼容旧格式）
+      el.innerHTML = renderAccountHTML(r, label);
     }})
     .catch(function(e) {{
       el.innerHTML = '<div class="cs-err">加载失败: ' + e + '</div>';
+  }});
+}}
+
+function miniMaxPct(value) {{
+  var rounded = Math.round(Number(value) * 10) / 10;
+  return (Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)) + '%';
+}}
+
+function miniMaxBoostLabel(boost) {{
+  var rounded = Math.round(Number(boost) * 10) / 10;
+  return (Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)) + '×';
+}}
+
+function miniMaxResetLabel(resetAt, resetInMs) {{
+  var timestamp = Number(resetAt);
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {{
+    var remaining = Number(resetInMs);
+    if (Number.isFinite(remaining) && remaining > 0) timestamp = Date.now() + remaining;
+  }}
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return '时间未知';
+  if (timestamp < 1000000000000) timestamp *= 1000;
+  var when = new Date(timestamp);
+  var pad = function(n) {{ return (n < 10 ? '0' : '') + n; }};
+  return (when.getMonth() + 1) + '-' + pad(when.getDate()) + ' ' + pad(when.getHours()) + ':' + pad(when.getMinutes());
+}}
+
+function miniMaxWindowHtml(name, quota) {{
+  var unlimited = quota.unlimited === true;
+  var remaining = Number(quota.remainingPercent);
+  var hasRemaining = quota.remainingPercent !== null && quota.remainingPercent !== undefined && Number.isFinite(remaining);
+  var boost = Number(quota.boost) > 0 ? Number(quota.boost) : 1;
+  var value = unlimited ? '不限量' : (hasRemaining ? '剩余 ' + miniMaxPct(remaining) : '暂无数据');
+  var barWidth = hasRemaining ? Math.max(0, Math.min(100, remaining)) : 0;
+  var bar = unlimited ? '' : '<div class="mm-quota-track" aria-hidden="true"><div class="mm-quota-fill" style="width:' + barWidth + '%"></div></div>';
+  var notes = [];
+  if (hasRemaining && boost !== 1) {{
+    notes.push('含 ' + miniMaxBoostLabel(boost) + ' 加成（基础 ' + miniMaxPct(remaining / boost) + '）');
+  }}
+  if (quota.total !== null && quota.total !== undefined) {{
+    notes.push('计数 已用 ' + escHtml(String(quota.used)) + ' / ' + escHtml(String(quota.total)));
+  }}
+  if (!unlimited) {{
+    notes.push('重置时间 ' + escHtml(miniMaxResetLabel(quota.resetAt, quota.resetInMs)));
+  }}
+  var note = notes.length ? '<div class="mm-quota-reset">' + notes.join(' · ') + '</div>' : '';
+  return '<div class="mm-quota-window"><span class="mm-label">' + name + '</span>' + bar +
+    '<span class="mm-quota-value">' + value + '</span>' + note + '</div>';
+}}
+
+async function loadMiniMaxQuota(label, button) {{
+  var card = button ? button.closest('.crack-status') : null;
+  if (!card) return;
+  var status = card.querySelector('.cs-loading, .mm-quota-error, .mm-quota-results');
+  if (button) {{ button.disabled = true; button.textContent = '查询中…'; }}
+  if (status) {{ status.className = 'cs-loading'; status.textContent = '正在查询套餐额度…'; }}
+  try {{
+    var response = await fetch('/api/targets/' + encodeURIComponent(label) + '/quota');
+    var result = await response.json();
+    if (!response.ok) throw new Error(result.detail || '额度查询失败');
+    if (!Array.isArray(result.models) || result.models.length === 0) {{
+      if (status) {{ status.className = 'mm-quota-results'; status.textContent = '暂无套餐额度数据'; }}
+      return;
+    }}
+    var html = '';
+    result.models.forEach(function(model) {{
+      html += '<div class="mm-quota-model">' + escHtml(model.name || '未知模型') + '</div>';
+      if (model.notInPlan) {{
+        html += '<div class="cs-never">此模型不在当前套餐内</div>';
+        return;
+      }}
+      if (String(model.name || '').toLowerCase() !== 'video') {{
+        html += miniMaxWindowHtml('5 小时', model.interval || {{}});
+      }}
+      html += miniMaxWindowHtml('周额度', model.weekly || {{}});
     }});
+    html += '<div class="mm-quota-hint">百分比为剩余比例；官方仅按时间窗口下发百分比，'
+      + 'M Plan 只有 5 小时与周两个额度窗口，没有月度窗口。</div>';
+    if (status) {{ status.className = 'mm-quota-results'; status.innerHTML = html; }}
+  }} catch (error) {{
+    if (status) {{
+      status.className = 'mm-quota-error';
+      status.textContent = '额度查询失败：' + String(error.message || error);
+    }}
+  }} finally {{
+    if (button) {{ button.disabled = false; button.textContent = '刷新额度'; }}
+  }}
 }}
 
 // 页面加载后加载所有 crack 卡片的额度/签到状态
 function initCrackStatus() {{
-  document.querySelectorAll('.crack-status').forEach(function(el) {{
+  document.querySelectorAll('.crack-status:not(.mm-quota-card)').forEach(function(el) {{
     loadCrackStatus(el.dataset.label, el);
   }});
 }}
@@ -3140,4 +3512,3 @@ async function loadAggregateStatus() {{
 </script>
 </body>
 </html>"""
-
