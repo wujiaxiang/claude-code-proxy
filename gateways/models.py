@@ -45,7 +45,7 @@ def _has_enabled_target_with_handler(handler: str) -> bool:
     """当前配置里是否存在指定 handler 的 enabled target。
 
     取代旧的全局 preferredProvider 判据：单一 provider 的假设在多 target 架构下已失真
-    （同时跑 copilot / qclaw / codebuddy 时，一个全局字段只能表达其中一个）。
+    （同时跑 copilot / codebuddy 时，一个全局字段只能表达其中一个）。
     读的是热重载全局 _srv._TARGETS，配置改动即时生效，无需缓存失效逻辑。
     """
     return any(
@@ -60,7 +60,6 @@ def _has_enabled_target_with_handler(handler: str) -> bool:
 
 _STATIC_SOURCE_BY_LABEL = {
     "codebuddy": "codebuddy",
-    "qclaw": "qclaw",
     "trae-work": "trae-work",
 }
 
@@ -69,13 +68,11 @@ _MODELS_SOURCE_BY_HANDLER: Dict[str, str] = {
     "copilot": "copilot",
     "aggregator": "aggregator",
     "gemini-native": "gemini-native",
-    "qclaw": "qclaw",
     "trae-work": "trae-work",
 }
 # handler=passthrough 时按 label 细分（label 是供应商身份，handler 只说明转发方式）
 _MODELS_SOURCE_BY_LABEL: Dict[str, str] = {
     "codebuddy": "codebuddy",
-    "qclaw": "qclaw",
     "trae-work": "trae-work",
     "anthropic": "anthropic",
     "anthropic-compatible": "anthropic",
@@ -236,7 +233,7 @@ def _get_target_models(label: str) -> List[dict]:
 
     返回 [{id, display_name, aliases, enabled, target, source}]，source 标记来源：
     anthropic（8081 顶层 models[]）/ aggregator（virtualModels）/
-    copilot（上游实时拉取）/ codebuddy|qclaw|trae-work|<handler>（静态 models[]）。
+    copilot（上游实时拉取）/ codebuddy|trae-work|<handler>（静态 models[]）。
     label 不存在时返回 []。
 
     注意：copilot target 会同步拉取上游（asyncio.run），故不可在运行中的事件
@@ -405,7 +402,7 @@ def _build_models_list(include_aliases: bool = True) -> List[dict]:
     """构建模型列表，同时兼容 OpenAI 和 Anthropic 两套规范。
 
     - 存在 enabled 的 copilot handler target：用下游 /models 缓存 + Claude Code 别名
-    - 无下游缓存时：按 enabled 的 qclaw / copilot handler 给硬编码 fallback + 别名
+    - 无下游缓存时：按 enabled 的 copilot handler 给硬编码 fallback + 别名
     - include_aliases=True：加 Anthropic 别名（8081 Anthropic 端口用）
     - include_aliases=False：只返回真实下游模型（8082 OpenAI 端口用）
 
@@ -446,21 +443,9 @@ def _build_models_list(include_aliases: bool = True) -> List[dict]:
             models.append(entry)
         return models
 
-    # ── 无下游缓存的 fallback（qclaw / gemini / anthropic 等）──
+    # ── 无下游缓存的 fallback（gemini / anthropic 等）──
     _passthrough_models = []
-    if _has_enabled_target_with_handler("qclaw"):
-        _passthrough_models = [
-            ("modelroute", "QClaw Model Route"),
-            ("pool-deepseek-v4-pro", "DeepSeek V4 Pro"),
-            ("pool-deepseek-v4-flash", "DeepSeek V4 Flash"),
-            ("pool-glm-5.2", "GLM 5.2"),
-            ("pool-glm-5.1", "GLM 5.1"),
-            ("pool-kimi-k2.7-code-highspeed", "Kimi K2.7 Code"),
-            ("pool-kimi-k2.6", "Kimi K2.6"),
-            ("pool-minimax-m3", "MiniMax M3"),
-            ("pool-minimax-m2.7", "MiniMax M2.7"),
-        ]
-    elif _has_enabled_target_with_handler("copilot"):
+    if _has_enabled_target_with_handler("copilot"):
         _passthrough_models = [
             (_copilot_big_model(), "Copilot Big"),
             (_copilot_medium_model(), "Copilot Medium"),
@@ -473,7 +458,7 @@ def _build_models_list(include_aliases: bool = True) -> List[dict]:
             "object": "model",
             "type": "model",
             "created": 1700000000,
-            "owned_by": "qclaw" if mid.startswith("pool") or mid == "modelroute" else "copilot",
+            "owned_by": "copilot",
             "display_name": display,
         })
 

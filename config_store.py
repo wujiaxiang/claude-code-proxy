@@ -16,13 +16,13 @@ TARGETS_PATH = Path(__file__).parent / "targets.json"
 SECRETS_PATH = Path(__file__).parent / "secrets.json"
 
 VALID_CATEGORIES = ("crack", "free", "paid", "aggregate")
-VALID_HANDLERS = ("passthrough", "copilot", "qclaw", "gemini-native", "trae-work", "aggregator", "anthropic", "open-go")
+VALID_HANDLERS = ("passthrough", "copilot", "gemini-native", "trae-work", "aggregator", "anthropic", "open-go")
 
 _REQUIRED_FIELDS = ("label", "listenPort", "category", "handler", "targetHost")
 
 # 顶层 server 段默认配置（.env 并入 targets.json 的单一事实源）。
 # 用户 server 段与此做一层深合并：顶层子键缺失补默认，嵌套 dict 的键缺失补默认。
-# 8081 legacy 清理：preferredProvider/legacyModels/copilot/qclaw 已移除（旧键静默忽略），
+# 8081 legacy 清理：preferredProvider/legacyModels/copilot 已移除（旧键静默忽略），
 # 只剩 listenPort/log/cache 三个运行时键。
 DEFAULT_SERVER_CONFIG = {
     "listenPort": 8081,               # 原 ANTHROPIC_PORT env
@@ -51,7 +51,7 @@ def _merge_server_config(user_server: dict) -> dict:
     """把用户 server 段深合并到 DEFAULT_SERVER_CONFIG 上（一层深合并，不递归）。
 
     顶层子键缺失用默认；嵌套 dict（log/cache）键缺失补默认。
-    已删除的旧键（preferredProvider/legacyModels/copilot/qclaw）不在
+    已删除的旧键（preferredProvider/legacyModels/copilot）不在
     DEFAULT_SERVER_CONFIG 中，合并后被自然丢弃（静默忽略）。
     """
     merged = {}

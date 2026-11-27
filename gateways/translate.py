@@ -5,7 +5,7 @@
 import json
 from typing import Any, Dict, List, Optional
 
-# 本地 token 估算（tiktoken）— 上游 QClaw 网关不返回 usage，需自行估算
+# 本地 token 估算（tiktoken）— 上游部分网关不返回 usage，需自行估算
 import tiktoken as _tiktoken
 
 # 缓存 tokenizer 实例（每个 encoding 只加载一次）
@@ -15,7 +15,7 @@ _TIKTOKEN_CACHE: Dict[str, "_tiktoken.Encoding"] = {}
 def _get_tokenizer(model_name: str) -> "_tiktoken.Encoding":
     """根据模型名选合适的 tokenizer。
 
-    QClaw 透传模型（DeepSeek/GLM/Kimi/MiniMax）以及 Claude 都用 cl100k_base 做近似估算——
+    透传模型（DeepSeek/GLM/Kimi/MiniMax）以及 Claude 都用 cl100k_base 做近似估算——
     这是经验上最接近的通用 tokenizer，估算误差通常在 ±10% 内，足够给 Claude Code 显示用量。
     """
     from server import logger

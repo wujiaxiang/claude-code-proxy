@@ -23,14 +23,6 @@ import sys
 if __name__ == "__main__" and "server" not in sys.modules:
     sys.modules["server"] = sys.modules["__main__"]
 
-# QClaw 网关符号（从 gateways/qclaw.py 拆分导入；内部对 server 模块为延迟导入，无循环依赖）
-from gateways.qclaw import (
-    _QCLAW_ALLOWED_KEYS,
-    _clean_qclaw_body,
-    _dpapi_unprotect,
-    _decrypt_qclaw_api_key,
-)
-
 # Copilot 网关符号（从 gateways/copilot.py 拆分导入；内部对 server 模块为延迟导入，无循环依赖）
 from gateways.copilot import (
     _RESPONSES_FINISH_REASON_MAP,
@@ -99,7 +91,6 @@ from gateways.translate import (
 
 # 错误翻译层（从 gateways/errors.py 下沉；内部对 server 模块为延迟导入，无循环依赖）
 from gateways.errors import (
-    _is_auth_expired_error,
     _VENDOR_ERROR_MAPS,
     _VENDOR_ERROR_PATTERNS,
     _VENDOR_RETRY_AFTER,
@@ -456,19 +447,6 @@ async def lifespan(app):
         except Exception as _ce:
             logger.warning(f"Failed to activate gateway capture: {_ce}")
 
-    # 启动诊断：验证 QClaw 链路是否正常
-    import httpx as _httpx
-    _qclaw_diag_base = _qclaw_base_url()
-    try:
-        async with _httpx.AsyncClient(timeout=_httpx.Timeout(10.0), trust_env=False) as _diag:
-            _r = await _diag.post(
-                f"{_qclaw_diag_base}/chat/completions",
-                json={"model": "pool-deepseek-v4-flash", "messages": [{"role": "system", "content": "hi"}, {"role": "user", "content": "hi"}], "max_tokens": 5},
-                headers={"Authorization": f"Bearer {QCLAW_API_KEY}", "Content-Type": "application/json", "User-Agent": "OpenAI/JS 6.39.1"},
-            )
-            logger.info(f"startup diag: QClaw upstream = {_r.status_code}")
-    except Exception as _e:
-        logger.warning(f"startup diag: QClaw upstream unreachable: {_e}")
     # 预热下游模型列表缓存（copilot/openai 等能从 /models 拉取的 provider）
     try:
         await _fetch_downstream_models()
@@ -486,7 +464,7 @@ async def lifespan(app):
                 has = bool(_cfg.resolve_secret(t, _SECRETS))
                 print(f"🔑 [{t['label']}] token {'已就绪' if has else '缺失（跳过破解，dashboard 可补）'}")
 
-    # ── 启动所有 target 驱动端口（8082 copilot, 8084 codebuddy, 8085 qclaw, 8090-8094 等）──
+    # ── 启动所有 target 驱动端口（8082/8083 copilot, 8084 codebuddy, 8090-8094 等）──
     # 8081 Anthropic 由 uvicorn FastAPI 处理（不在此处启动）；排除 handler=="anthropic"
     for t in _TARGETS:
         if not t.get("enabled", True):
@@ -636,18 +614,6 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         f"📋 BODY PREVIEW: {json.dumps(body_json, ensure_ascii=False)[:2000]}"
     )
     return JSONResponse(status_code=422, content={"detail": exc.errors(), "body": body_json})
-
-# ─── QClaw 上游直连配置 ───
-# 上游 LLM 接口（OpenAI 兼容），从 QClaw 客户端本地存储解密 API Key。
-# base URL 不再读 server 段（已删除 server.qclaw），由 _qclaw_base_url() 在调用时
-# 从 qclaw target（targetHost + routePrefix）实时推导（见下方函数，定义在 _TARGETS 之后）。
-
-
-QCLAW_API_KEY = _decrypt_qclaw_api_key()
-if QCLAW_API_KEY:
-    print(f"🔑 QClaw API Key decrypted: {QCLAW_API_KEY[:12]}...{QCLAW_API_KEY[-4:]}")
-else:
-    print("⚠️  QClaw API Key not available (set QCLAW_API_KEY env or ensure QClaw client is logged in)")
 
 # ─── GitHub Copilot Enterprise 配置 ───
 # COPILOT_GHE_TOKEN：私密凭据，已收敛到 secrets.json copilot_token 字段（唯一事实源，
@@ -907,18 +873,6 @@ def _copilot_small_model() -> str:
     return _copilot_model_role("small")
 
 
-def _qclaw_base_url() -> str:
-    """QClaw 上游 base URL：从 qclaw target 的 targetHost + routePrefix 推导。
-
-    qclaw target 的 handler 是 passthrough（非 "qclaw"），故按 label 匹配。
-    """
-    for t in _TARGETS:
-        if t.get("label") == "qclaw" and t.get("enabled", True):
-            host = t.get("targetHost", "")
-            prefix = t.get("routePrefix", "")
-            return f"https://{host}{prefix}" if host else ""
-    return ""
-
 # ─── 聚合网关（8080）单例引擎 + 重载去重签名 ───
 _AGGREGATOR_ENGINE = None  # type: ignore
 _AGGREGATOR_CONFIG_SIG: Optional[str] = None
@@ -1086,7 +1040,7 @@ def _resolve_auth(headers: dict, target: Optional[dict] = None, provider: Option
 
 
 def _handler_prepare_body(target: dict, body_bytes: bytes):
-    """按 handler 处理请求体：模型别名解析（仅 anthropic）+ qclaw body 清理。
+    """按 handler 处理请求体：模型别名解析（仅 anthropic）+ codebuddy body 清理。
     返回 (new_body_bytes, body_json_or_None, cross_port_target_or_None)。
     cross_port_target 非 None 时表示该请求应整体路由到另一端口（调用方处理）。
     """
@@ -1112,14 +1066,7 @@ def _handler_prepare_body(target: dict, body_bytes: bytes):
             body_json["model"] = mapped["model"]
         else:
             cross_port_target = dict(mapped)
-    if target.get("cleanQclawBody"):
-        # QClaw 网关要求必须有 system message 且只接受白名单字段（防 9002）
-        msgs = body_json.get("messages", [])
-        if not any(m.get("role") == "system" for m in msgs):
-            msgs.insert(0, {"role": "system", "content": "You are Claude, a helpful AI assistant."})
-            body_json["messages"] = msgs
-        body_json = _clean_qclaw_body(body_json)
-    elif target.get("cleanCodebuddyBody"):
+    if target.get("cleanCodebuddyBody"):
         # codebuddy 上游(copilot.tencent.com)不兼容 opencode 注入的思考链参数，
         # 透传会触发内容过滤拦截(#2071)；剥离而非全白名单，保留腾讯支持的正常字段。
         body_json = _clean_codebuddy_body(body_json)
@@ -1170,13 +1117,6 @@ def _handler_prepare_headers(target: dict, fwd_headers: dict, body_json: dict) -
     # 补充 header（如 copilot 的 Copilot-Integration-Id）
     for k, v in (target.get("extraHeaders") or {}).items():
         fwd_headers[k] = v
-    # qclaw（cleanQclawBody target）上游要求 UA 精确等于 OpenAI/JS 6.39.1
-    # 客户端透传的 user-agent（python-httpx 等）必须清除——否则 httpx 会把两个 UA
-    # 合并成逗号分隔值（"python-httpx/0.28.1, OpenAI/JS 6.39.1"），上游 400 invalid request。
-    # UA 值由 target.extraHeaders 注入（见 _prepare_fwd_headers 上方），此处仅清旧 UA 防合并。
-    if target.get("cleanQclawBody"):
-        for _hk in [k for k in fwd_headers if k.lower() == "user-agent" and k != "User-Agent"]:
-            del fwd_headers[_hk]
     # open-go handler（8094 → opencode.ai Console Go）上游自 2026-09-05 起强制要求
     # x-opencode-session 头（每轮对话稳定 ID，用于路由亲和 / prompt-cache 命中率 / 风控）。
     # 缺失则上游 400 MissingSessionID。网关侧兜底，仅作用于 open-go，不影响其它 target：
@@ -1387,7 +1327,7 @@ async def _config_watcher():
 def _run_crack_tool(crack_tool: str) -> bool:
     """调用破解工具脚本提取 token（超时 30s）。成功返回 True。"""
     import subprocess
-    # ── OS 守卫：非 Windows 的本地客户端破解（qclaw/codebuddy）暂不支持 ──
+    # ── OS 守卫：非 Windows 的本地客户端破解（codebuddy）暂不支持 ──
     if sys.platform != "win32" and "copilot" not in (crack_tool or ""):
         logger.warning(
             f"🔓 破解工具 {crack_tool} 跳过：当前 OS={sys.platform} 仅支持 Windows 本地客户端破解，待后续补齐"
@@ -1423,7 +1363,6 @@ def _crack_env_check(target: dict) -> dict:
     返回 {"available": bool, "reason": str}。
     - copilot: 需要 gh CLI 在 PATH 中（跨平台，仅命令行依赖）
     - codebuddy: 仅支持 Windows 本地目录探测；其他 OS 提示未实现
-    - qclaw: 仅支持 Windows DPAPI 解密（app-store.json）；其他 OS 提示未实现
     - trae-work: 预留骨架，未实现 → 不可用
     """
     import shutil
@@ -1458,14 +1397,6 @@ def _crack_env_check(target: dict) -> dict:
         if found:
             return {"available": True, "reason": "检测到 CodeBuddy 客户端目录"}
         return {"available": False, "reason": "未检测到 CodeBuddy 客户端安装目录，无法自动提取 token"}
-
-    if "qclaw" in tool:
-        if os.environ.get("QCLAW_API_KEY"):
-            return {"available": True, "reason": "QCLAW_API_KEY 环境变量已设置"}
-        appdata = os.environ.get("APPDATA", "")
-        if appdata and (Path(appdata) / "QClaw" / "app-store.json").exists():
-            return {"available": True, "reason": "检测到 QClaw 客户端登录信息"}
-        return {"available": False, "reason": "未检测到 QClaw 客户端（app-store.json 缺失），无法本地提取 API Key"}
 
     if "traework" in tool or "trae" in tool:
         # Trae Work 认证数据在 %APPDATA%\\TRAE SOLO CN\\User\\globalStorage\\storage.json
@@ -1600,28 +1531,6 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
         # 不进 usage_daily（否则与它转发到的下游真实端口重复计数）。
         if target.get("handler") != "aggregator":
             _bump_usage_target(label, "totalRequests")
-
-        # ── qclaw /v1/models：上游（mmgrcalltoken.3g.qq.com）不提供 /models 接口，
-        #    转发会得到 404，导致 opencode 等客户端拉不到模型列表。这里直接返回
-        #    targets.json 中 qclaw target 声明的 enabled=true 模型（OpenAI 格式），
-        #    作为 qclaw 的"官方模型列表"单一事实源（与 _handle_traework 的 models 处理一致）。
-        #    放在 crack 401 检查之前：模型列表是元数据，缺 token 也应可列出。
-        if target.get("label") == "qclaw" and path == "/v1/models" and method == "GET":
-            _qclaw_models = [
-                {"id": m["id"], "object": "model", "created": 1700000000, "owned_by": "qclaw"}
-                for m in (target.get("models") or [])
-                if isinstance(m, dict) and m.get("enabled", False)
-            ]
-            _qclaw_payload = json.dumps(
-                {"data": _qclaw_models, "object": "list", "has_more": False}
-            ).encode()
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
-                % (len(_qclaw_payload), _qclaw_payload)
-            )
-            await writer.drain()
-            writer.close()
-            return
 
         # ── crack 类缺 token → 401（不转发上游）──
         if target.get("category") == "crack" and not _cfg.resolve_secret(target, _SECRETS):
@@ -2645,7 +2554,7 @@ async def list_ollama_tags():
             "model": m["id"],
             "modified_at": "2024-01-01T00:00:00Z",
             "size": 0,
-            "details": {"family": "qclaw", "parameter_size": "unknown"},
+            "details": {"family": "unknown", "parameter_size": "unknown"},
         })
     return {"models": models}
 

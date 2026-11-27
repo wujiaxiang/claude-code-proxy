@@ -16,7 +16,7 @@ from typing import Optional, Tuple
 # 覆盖 Anthropic 标准 error.type 枚举（401/400/403/404/503/504/500）。
 # 字段特征, 目标状态码, SSE error type, 说明
 _VENDOR_ERROR_MAPS = [
-    ("ResourceExhausted", 429, "rate_limit_error", "qclaw/nvidia/openrouter 资源耗尽（并发限制）"),
+    ("ResourceExhausted", 429, "rate_limit_error", "nvidia/openrouter 资源耗尽（并发限制）"),
     ("Worker local total request limit reached", 429, "rate_limit_error", "nvidia/openrouter 本地并发已满"),
     ("rate_limit_exceeded", 429, "rate_limit_error", "OpenAI 标准限流码"),
     ("too_many_requests", 429, "rate_limit_error", "OpenAI 标准限流码"),
@@ -61,12 +61,6 @@ _VENDOR_ERROR_PATTERNS = [
 _VENDOR_RETRY_AFTER = int(os.environ.get("VENDOR_RETRY_AFTER_SECONDS", "3"))
 
 
-def _is_auth_expired_error(exc: Exception) -> bool:
-    """判断是否为 QClaw 网关 upstream auth 过期 (9002)。"""
-    msg = str(exc).lower()
-    return "9002" in msg or "该功能暂不可用" in msg
-
-
 def _map_upstream_error(body_text: str) -> Optional[Tuple[int, str]]:
     """根据错误映射表把上游错误体转成 (http_status, sse_error_type)。
 
@@ -95,7 +89,6 @@ def _vendor_body_retryable(body_text: str) -> bool:
 
 # 导出供 server.py 重新导出的公共符号
 __all__ = [
-    "_is_auth_expired_error",
     "_VENDOR_ERROR_MAPS",
     "_VENDOR_ERROR_PATTERNS",
     "_VENDOR_RETRY_AFTER",
