@@ -75,9 +75,6 @@ def test_capabilities_derivation():
             # 普通 crack passthrough → can_prune=False, modelsSource="codebuddy"
             {"label": "codebuddy", "listenPort": 8084, "category": "crack",
              "handler": "passthrough", "targetHost": "y.com", "models": []},
-            # qclaw handler
-            {"label": "qclaw", "listenPort": 8085, "category": "crack",
-             "handler": "qclaw", "targetHost": "z.com", "models": []},
             # trae-work handler
             {"label": "trae-work", "listenPort": 8086, "category": "crack",
              "handler": "trae-work", "targetHost": "w.com", "models": []},
@@ -98,7 +95,6 @@ def test_capabilities_derivation():
     assert caps[8084]["can_prune"] is False, caps[8084]
     assert caps[8084]["modelsSource"] == "codebuddy", caps[8084]
     # 其它 modelsSource 取值
-    assert caps[8085]["modelsSource"] == "qclaw", caps[8085]
     assert caps[8086]["modelsSource"] == "trae-work", caps[8086]
     assert caps[8080]["modelsSource"] == "aggregator", caps[8080]
     assert caps[8081]["modelsSource"] == "anthropic", caps[8081]

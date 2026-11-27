@@ -89,7 +89,7 @@ def test_api_targets_endpoint():
     targets = data.get("targets", [])
     assert isinstance(targets, list), "/api/targets 返回的 targets 应为 JSON 数组"
     labels = {t.get("label", "") for t in targets}
-    for expected in ("copilot", "codebuddy", "qclaw", "trae-work",
+    for expected in ("copilot", "codebuddy", "trae-work",
                      "openrouter", "nvidia", "gemini", "opencode-zen"):
         assert expected in labels, f"/api/targets 缺少 label: {expected}"
 
@@ -649,7 +649,7 @@ def test_config_export_contains_secrets_values():
     assert resp.status == 200
     data = json.loads(body)
     secrets = data.get("secrets") or {}
-    # 至少一个 crack 网关 token 非空（copilot_token / codebuddy_token / qclaw_api_key 等）
+    # 至少一个 crack 网关 token 非空（copilot_token / codebuddy_token / trae_work_token 等）
     non_empty = {k: v for k, v in secrets.items() if isinstance(v, str) and v}
     assert non_empty, "secrets 段应含至少一个非空凭据"
     # 导出内容不得是打码形态（不含 '...' 掩码且长度 > 10 的才算真值）

@@ -102,9 +102,9 @@ def test_b_upsert_day_accumulates_on_same_key():
         day = "2026-02-02"
         delta = {"requests": 1, "ok": 1, "err": 0, "translated429": 0,
                  "prompt_tokens": 10, "completion_tokens": 5}
-        assert usage_store.upsert_day(day, "qclaw", "glm-4", delta) is True, \
+        assert usage_store.upsert_day(day, "codebuddy", "glm-4", delta) is True, \
             "首次 upsert_day 应返回 True"
-        usage_store.upsert_day(day, "qclaw", "glm-4",
+        usage_store.upsert_day(day, "codebuddy", "glm-4",
                                {"requests": 1, "ok": 0, "err": 1, "translated429": 2,
                                 "prompt_tokens": 90, "completion_tokens": 15})
         row = usage_store.get_trend(3650)[day]
@@ -116,13 +116,13 @@ def test_b_upsert_day_accumulates_on_same_key():
         assert row["completion_tokens"] == 20, f"completion_tokens 应为 20，实际 {row['completion_tokens']}"
 
         # 不同 model 走独立主键行，同日聚合时相加
-        usage_store.upsert_day(day, "qclaw", "kimi", {"requests": 3, "ok": 3})
+        usage_store.upsert_day(day, "codebuddy", "kimi", {"requests": 3, "ok": 3})
         row2 = usage_store.get_trend(3650)[day]
         assert row2["requests"] == 5, f"同日跨 model 应聚合为 5，实际 {row2['requests']}"
         assert row2["ok"] == 4, f"同日跨 model ok 应为 4，实际 {row2['ok']}"
 
         # 缺省字段按 0 处理，不得报错
-        usage_store.upsert_day(day, "qclaw", "kimi", {"requests": 1})
+        usage_store.upsert_day(day, "codebuddy", "kimi", {"requests": 1})
         row3 = usage_store.get_trend(3650)[day]
         assert row3["requests"] == 6, f"缺省字段应按 0 累加，实际 {row3['requests']}"
         assert row3["ok"] == 4, f"未提供的 ok 不应变化，实际 {row3['ok']}"
@@ -250,7 +250,7 @@ def test_g_upsert_anthropic_day_accumulates():
 def test_h_upsert_aggregator_day_accumulates_and_merges_error_types():
     with _TempDb():
         usage_store.init_db()
-        day, vm, mem = "2026-07-07", "agg:opus", "qclaw"
+        day, vm, mem = "2026-07-07", "agg:opus", "codebuddy"
         assert usage_store.upsert_aggregator_day(
             day, vm, mem,
             {"requests": 1, "ok": 1, "degraded": 0, "err": 0,
@@ -363,7 +363,7 @@ def test_j_upsert_day_merges_error_types():
 def test_k_upsert_day_no_error_types_preserves_existing():
     with _TempDb():
         usage_store.init_db()
-        day, label, model = "2026-08-09", "qclaw", "kimi"
+        day, label, model = "2026-08-09", "codebuddy", "kimi"
         usage_store.upsert_day(
             day, label, model,
             {"requests": 1, "error_types": {"5xx": 5}},

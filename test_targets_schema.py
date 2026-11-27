@@ -40,10 +40,10 @@ def test_migrate_old_array_format():
 
 def test_load_new_object_format():
     """新格式（顶层对象）加载：顶层 models/modelDefaults 迁移进 anthropic target（T3 架构统一）。"""
-    new = {"modelDefaults": {"defaultPort": 8085}, "targets": [
-        {"label": "qclaw", "listenPort": 8085, "category": "crack", "handler": "qclaw",
-         "targetHost": "mmgrcalltoken.3g.qq.com", "targetPort": 443, "targetProtocol": "https",
-         "routePrefix": "/aizone/v1", "crackTool": "crack_qclaw.py", "secretRef": "qclaw_api_key",
+    new = {"modelDefaults": {"defaultPort": 8084}, "targets": [
+        {"label": "codebuddy", "listenPort": 8084, "category": "crack", "handler": "passthrough",
+         "targetHost": "copilot.tencent.com", "targetPort": 443, "targetProtocol": "https",
+         "routePrefix": "/v1", "crackTool": "crack_codebuddy.py", "secretRef": "codebuddy_token",
          "models": []},
     ], "models": [{"name": "sonnet", "aliases": [], "target": {"port": 8082, "model": "claude-sonnet"}}]}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
@@ -51,12 +51,12 @@ def test_load_new_object_format():
         p = Path(f.name)
     try:
         cfg = config_store.load_targets(p)
-        assert cfg["targets"][0]["label"] == "qclaw"
+        assert cfg["targets"][0]["label"] == "codebuddy"
         # T3: 顶层 models/modelDefaults 迁移进 anthropic target，顶层置空
         assert cfg["models"] == [], f"顶层 models 应已迁移置空，实际: {cfg['models']}"
         anth = config_store._get_anthropic_target(cfg)
         assert anth is not None, "应自动创建 anthropic target"
-        assert anth["modelDefaults"]["defaultPort"] == 8085, f"嵌套 modelDefaults 应保留原值: {anth.get('modelDefaults')}"
+        assert anth["modelDefaults"]["defaultPort"] == 8084, f"嵌套 modelDefaults 应保留原值: {anth.get('modelDefaults')}"
         assert len(anth["models"]) == 1 and anth["models"][0]["name"] == "sonnet", \
             f"嵌套 models 应含原顶层 models: {anth.get('models')}"
     finally:
@@ -318,9 +318,9 @@ def _load_cfg_with(raw: dict) -> dict:
 
 
 #   精简后 server 段键（8081 legacy 清理 + T3 dashboardPort 加入）。
-#   旧键 preferredProvider / legacyModels / copilot / qclaw 已从 DEFAULT_SERVER_CONFIG 移除。
+#   旧键 preferredProvider / legacyModels / copilot 已从 DEFAULT_SERVER_CONFIG 移除。
 SLIM_SERVER_KEYS = {"listenPort", "dashboardPort", "log", "cache"}
-REMOVED_SERVER_KEYS = ("preferredProvider", "legacyModels", "copilot", "qclaw")
+REMOVED_SERVER_KEYS = ("preferredProvider", "legacyModels", "copilot")
 
 
 def test_server_section_slim_shape():
@@ -358,7 +358,6 @@ def test_server_section_legacy_keys_ignored():
         "preferredProvider": "openai",
         "legacyModels": {"big": "gpt-4.1", "medium": "gpt-4.1", "small": "gpt-4.1-mini"},
         "copilot": {"gheHost": "copilot-api.bmw.ghe.com", "integrationId": "copilot-developer-cli"},
-        "qclaw": {"baseUrl": "https://mmgrcalltoken.3g.qq.com/aizone/v1"},
         "log": {"debug": True},
     }
     errors = validate_targets({"targets": [], "models": [], "server": legacy})
@@ -580,11 +579,11 @@ def test_repo_targets_file_valid():
     errors = config_store.validate_targets(cfg)
     assert errors == [], f"targets.json 校验失败: {errors}"
     labels = {t["label"] for t in cfg["targets"]}
-    for expected in ("copilot", "codebuddy", "qclaw", "trae-work",
+    for expected in ("copilot", "codebuddy", "trae-work",
                      "openrouter", "nvidia", "gemini", "opencode-zen", "open-go"):
         assert expected in labels, f"缺少 target: {expected}"
     ports = {t["listenPort"] for t in cfg["targets"]}
-    for expected_port in (8082, 8084, 8085, 8086, 8090, 8091, 8092, 8093, 8094):
+    for expected_port in (8082, 8084, 8086, 8090, 8091, 8092, 8093, 8094):
         assert expected_port in ports, f"缺少端口: {expected_port}"
     # trae-work 预留：确认存在即可（enabled 状态为基线数据，不在此断言）
     tw = next(t for t in cfg["targets"] if t["label"] == "trae-work")
@@ -611,8 +610,8 @@ def test_handler_prepare_body_alias_scoped_to_anthropic():
     ]
     _srv._MODELS_CFG["modelDefaults"] = {"defaultPort": 8082}
     try:
-        # 非 anthropic 端口（passthrough/copilot/qclaw）：全局别名不生效，模型名原样透传
-        for handler in ("passthrough", "copilot", "qclaw"):
+        # 非 anthropic 端口（passthrough/copilot）：全局别名不生效，模型名原样透传
+        for handler in ("passthrough", "copilot"):
             b, j, cross = _srv._handler_prepare_body(
                 {"label": "x", "handler": handler, "listenPort": 8082},
                 b'{"model": "sonnet", "messages": []}')
@@ -674,7 +673,7 @@ def test_get_target_models_copilot():
 
 
 def test_get_target_models_static():
-    """codebuddy/qclaw 类 → target.get('models') 静态来源，source 正确。"""
+    """codebuddy 类 → target.get('models') 静态来源，source 正确。"""
     import server as _srv
     tgt = {"label": "codebuddy-8084", "listenPort": 8084, "category": "crack",
            "handler": "passthrough", "targetHost": "x",
@@ -684,7 +683,7 @@ def test_get_target_models_static():
         models = _srv._get_target_models("codebuddy-8084")
         assert models, "静态模型应非空"
         assert models[0]["id"] == "m1", f"应含 m1: {models}"
-        assert models[0].get("source") in ("codebuddy", "qclaw", "trae-work", "passthrough"), \
+        assert models[0].get("source") in ("codebuddy", "trae-work", "passthrough"), \
             f"source 应标记静态来源: {models[0]}"
     finally:
         restore()

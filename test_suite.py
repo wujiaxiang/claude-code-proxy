@@ -13,7 +13,6 @@ Claude Code 代理统一测试套件
   python test_suite.py --no-streaming # 跳过流式测试
 
 环境变量:
-  PREFERRED_PROVIDER=qclaw            # qclaw（默认）或其他
   BIG_MODEL / MEDIUM_MODEL / SMALL_MODEL  # 覆盖默认 pool-* 模型名
   PROXY_HOST / PROXY_PORT             # 覆盖默认 127.0.0.1:8082
 """
