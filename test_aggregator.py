@@ -383,10 +383,12 @@ def test_classify_failure_status_codes():
     """classify_failure 三层判定：状态码优先于文本，2xx 绝不文本兜底。"""
     eng = AggregatorEngine(make_target(), rng=random.Random(1))
 
-    # 已知状态码直接返回映射分类
-    assert eng.classify_failure(401, "", lambda t: False) == "retry_other_or_fallback"
+    # 已知状态码直接返回映射分类（400/401/403 属瞬时故障 → 只换端点，不熔断）
+    assert eng.classify_failure(401, "", lambda t: False) == "retry_other"
     assert eng.classify_failure(500, "", lambda t: False) == "retry_same"
-    assert eng.classify_failure(400, "", lambda t: False) == "retry_other_or_fallback"
+    assert eng.classify_failure(400, "", lambda t: False) == "retry_other"
+    assert eng.classify_failure(403, "", lambda t: False) == "retry_other"
+    assert eng.classify_failure(402, "", lambda t: False) == "retry_other_or_fallback"
 
     # 关键回归：2xx 即使 body 命中配额文本也绝不判定为熔断/重试
     assert eng.classify_failure(200, "insufficient credit", lambda t: True) == "success"
@@ -402,7 +404,7 @@ def test_classify_failure_status_codes():
 
 
 async def _assert_auth_class_trips_and_fails_over(status_code, expected_reason):
-    """401/402/403 共用编排：首个端点返回该状态码 → 熔断 + 换端点成功。"""
+    """402 欠费专用编排：首个端点返回 402 → 熔断 + 换端点成功。"""
     eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
     tripped = spy_trip(eng)
     calls = []
@@ -434,9 +436,42 @@ async def _assert_auth_class_trips_and_fails_over(status_code, expected_reason):
     assert stats[failed_key]["error_types"].get(expected_reason, 0) >= 1
 
 
-async def test_route_request_401_triggers_fallback_and_trip():
-    """401 凭据失效 → 熔断该端口（reason=401_auth）并换到池内另一端点。"""
-    await _assert_auth_class_trips_and_fails_over(401, "401_auth")
+async def _assert_transient_class_fails_over_without_tripping(status_code, expected_reason):
+    """400/401/403 瞬时故障编排：换端点成功，但**全程绝不熔断**。
+
+    2026-09-28 收窄熔断后的关键回归：瞬时故障（客户端体/凭据/WAF 拦截）只该换端点，
+    熔断会把该端口从它服务的所有虚拟模型里一起摘掉 300s。
+    """
+    eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
+    tripped = spy_trip(eng)
+    calls = []
+
+    async def send_fn(member, info):
+        calls.append(member.port)
+        if len(calls) == 1:
+            return fake_response(status_code, '{"error":"denied"}')
+        return fake_response(200, '{"ok":true}')
+
+    member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+
+    first_port = calls[0]
+    assert len(calls) == 2, f"应换端点重试一次，实际尝试 {calls}"
+    assert member.port != first_port, f"应换到另一个端口，仍是 {member.port}"
+    assert getattr(result, "status_code", None) == 200
+
+    # 核心断言：trip 全程未被调用
+    assert len(tripped) == 0, f"{status_code} 属瞬时故障，绝不应触发熔断，却发生了 {tripped}"
+    assert eng.tripped_ports() == {}, f"{status_code} 后不应有任何端口处于熔断态"
+
+    # 失败仍要留统计，便于 dashboard 观测
+    stats = eng.get_stats()["virtual_models"]["agg:pair"]
+    failed_key = next(k for k in stats if k.startswith(f"{first_port}:"))
+    assert stats[failed_key]["error_types"].get(expected_reason, 0) >= 1
+
+
+async def test_route_request_401_fails_over_without_tripping():
+    """401 凭据失效 → 换端点重试，但不熔断（凭据可能已自动刷新/属瞬时）。"""
+    await _assert_transient_class_fails_over_without_tripping(401, "401_auth")
 
 
 async def test_route_request_402_triggers_fallback_and_trip():
@@ -444,9 +479,9 @@ async def test_route_request_402_triggers_fallback_and_trip():
     await _assert_auth_class_trips_and_fails_over(402, "402_billing")
 
 
-async def test_route_request_403_triggers_fallback_and_trip():
-    """403 禁止 → 熔断该端口（reason=403_forbidden）并换到池内另一端点。"""
-    await _assert_auth_class_trips_and_fails_over(403, "403_forbidden")
+async def test_route_request_403_fails_over_without_tripping():
+    """403 禁止/WAF 拦截 → 换端点重试，但不熔断（8093 实测为 WAF 瞬时拦截）。"""
+    await _assert_transient_class_fails_over_without_tripping(403, "403_forbidden")
 
 
 async def test_route_request_429_fails_over_without_tripping():
@@ -517,7 +552,7 @@ async def test_route_request_5xx_retries_same_then_fails_over_without_tripping()
 
 
 async def test_route_request_400_fallback_to_other_endpoint():
-    """400 客户端错误 → 降级到其他端点：重试、换端点、熔断。"""
+    """400 客户端错误 → 换端点重试成功，且不熔断（瞬时故障不摘端口）。"""
     eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
     tripped = spy_trip(eng)
     calls = []
@@ -536,14 +571,38 @@ async def test_route_request_400_fallback_to_other_endpoint():
     assert member.port != first_port, f"应换到另一个端口，仍是 {member.port}"
     assert getattr(result, "status_code", None) == 200
 
-    # 熔断确实发生，且 reason 正确
-    assert tripped == [(first_port, "400_client_error")], f"熔断记录不符: {tripped}"
+    # 瞬时故障不熔断
+    assert len(tripped) == 0, f"400 属瞬时故障，绝不应触发熔断，却发生了 {tripped}"
+    assert eng.tripped_ports() == {}
+    assert member.port not in eng.tripped_ports(), "成功端口不应被熔断"
+
+    stats = eng.get_stats()["virtual_models"]["agg:pair"]
+    failed_key = next(k for k in stats if k.startswith(f"{first_port}:"))
+    assert stats[failed_key]["error_types"].get("400_client_error", 0) >= 1
+
+
+async def test_route_request_quota_text_trips_port():
+    """关键回归：配额耗尽文本（欠费语义）才熔断端口——收窄熔断后的唯一文本入口。"""
+    eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
+    tripped = spy_trip(eng)
+    calls = []
+
+    async def send_fn(member, info):
+        calls.append(member.port)
+        if len(calls) == 1:
+            # 418 不在状态码映射表 → 走文本兜底，命中配额词
+            return fake_response(418, '{"error":"insufficient credit balance"}')
+        return fake_response(200, '{"ok":true}')
+
+    member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+
+    first_port = calls[0]
+    assert getattr(result, "status_code", None) == 200
+    assert member.port != first_port
+    assert tripped == [(first_port, "quota_text")], f"配额文本应熔断，实际 {tripped}"
     breakers = eng.tripped_ports()
-    assert first_port in breakers, f"端口 {first_port} 应被熔断"
-    assert breakers[first_port].state == "tripped"
-    assert breakers[first_port].reason == "400_client_error"
-    # 未失败的端口不应被熔断
-    assert member.port not in breakers, "成功端口不应被熔断"
+    assert first_port in breakers and breakers[first_port].state == "tripped"
+    assert breakers[first_port].reason == "quota_text"
 
 
 async def test_route_request_unclassified_status_logs_warning():

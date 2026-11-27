@@ -88,6 +88,13 @@ async def _handle_aggregate_request(reader, writer, target, method, path, raw_pa
     async def send_fn(member, info):
         member_body = dict(body_json)
         member_body["model"] = member.model
+        # 成员级思考等级：配置了 variant 就强制覆盖客户端自带的值（聚合池成员的
+        # 思考深度应由运维统一控制，避免同一虚拟模型在不同成员上深度不一致）。
+        # 写 chat 协议的 reasoning_effort：下游 8082/8093/8094 在 chat→responses
+        # 转换时会映射为 reasoning.effort（open-go 侧另有 max→high 兜底）。
+        # variant 为 None（default）时完全不动 body，保留客户端自选等级。
+        if member.variant:
+            member_body["reasoning_effort"] = member.variant
         member_body_bytes = json.dumps(member_body, ensure_ascii=False).encode("utf-8")
 
         # 聚合层不透传客户端凭据（authorization / x-api-key）：

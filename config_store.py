@@ -542,6 +542,12 @@ def _validate_pool_member(label: str, vmid: str, pool_key: str, idx: int, m: obj
     if weight is not None and (isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight < 0):
         _err(errors, f"{mbase}.weight",
              f"aggregator target '{label}' 虚拟模型 '{vmid}' {pool_key}[{idx}] 的 weight 必须为非负数字")
+    # variant（可选思考等级）：缺失或 null = default；给出时必须为字符串
+    # （枚举值不硬性限制——上游档位会演进，open-go 侧已有 max→high 兜底）。
+    variant = m.get("variant")
+    if variant is not None and not isinstance(variant, str):
+        _err(errors, f"{mbase}.variant",
+             f"aggregator target '{label}' 虚拟模型 '{vmid}' {pool_key}[{idx}] 的 variant 必须为字符串（留空/省略表示 default）")
 
 
 def save_targets(cfg: dict, path: Path = TARGETS_PATH) -> None:

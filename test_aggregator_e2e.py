@@ -315,6 +315,28 @@ async def test_e2e_multi_vm_isolation_shared_port():
         pass
 
 
+def test_e2e_member_variant_optional_thinking_level():
+    """池成员可选 variant（思考等级）：配置给出则解析为该等级；
+    未给出 / 空串 / 纯空白 → None（default，聚合时不强制，覆盖客户端自带值）。"""
+    t = make_target()
+    t["virtualModels"] = {
+        "agg:var-set": {"defaultPool": [{"port": 8082, "model": "gpt-6-luna", "variant": "high"}]},
+        "agg:var-missing": {"defaultPool": [{"port": 8082, "model": "gpt-6-luna"}]},
+        "agg:var-empty": {"defaultPool": [{"port": 8082, "model": "gpt-6-luna", "variant": ""}]},
+        "agg:var-blank": {"defaultPool": [{"port": 8082, "model": "gpt-6-luna", "variant": "   "}]},
+    }
+    eng = AggregatorEngine.from_target(t)
+
+    assert eng.pick_member("agg:var-set", session_id=None).variant == "high", \
+        "配置 variant=high 应解析到成员"
+    assert eng.pick_member("agg:var-missing", session_id=None).variant is None, \
+        "未配置 variant 应为 None（default）"
+    assert eng.pick_member("agg:var-empty", session_id=None).variant is None, \
+        "variant 空串应归一化为 None（default）"
+    assert eng.pick_member("agg:var-blank", session_id=None).variant is None, \
+        "variant 纯空白应归一化为 None（default）"
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

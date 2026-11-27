@@ -9,9 +9,13 @@
    _VENDOR_ERROR_PATTERNS 完全分离。429 类文本（rate_limit_exceeded / too_many_requests /
    ResourceExhausted / rate_limit_error）绝不触发熔断；只有 "insufficient credit" /
    "quota exceeded" / "余额不足" 这类配额耗尽文本才触发熔断。
-4. 降级池（fallbackPool）成功后不更新会话粘性——降级是临时逃生舱，会话仍应偏好默认池，
+4. **熔断只认欠费**（2026-09-28 收窄）：仅 402 与配额文本命中才 trip 端口。
+   400/401/403（客户端体、凭据失效、WAF 拦截）与 429/5xx/408 一样属瞬时故障，
+   只换端点重试、不摘端口——瞬时故障熔断会连带摘掉该端口服务的所有虚拟模型。
+   依据：8093(opencode-zen) 一次 16.8s 慢响应后的 403 让整个端口被摘 300s。
+5. 降级池（fallbackPool）成功后不更新会话粘性——降级是临时逃生舱，会话仍应偏好默认池，
    下次请求继续走默认池 + 粘性优先，除非粘性成员被熔断。
-5. 重试语义：defaultRetries 是默认池最多尝试次数（含首次），每次尝试挑选不同成员
+6. 重试语义：defaultRetries 是默认池最多尝试次数（含首次），每次尝试挑选不同成员
    （避免反复打同一个失败成员）。粘性成员失败但未被熔断 → 不更新粘性；
    粘性成员被熔断 → 后续请求会重新粘到新的成功成员。
 """
@@ -32,13 +36,35 @@ class AllPoolsExhausted(Exception):
         self.last_error = last_error
 
 
+async def _discard_response(result) -> None:
+    """关闭并丢弃被聚合引擎放弃的响应，释放连接池槽位。
+
+    send_fn 以 stream=True 发送请求，返回的 httpx 响应若既不读也不关，
+    底层连接永远无法归还池：对端（本地成员端口）关闭后 socket 变
+    CLOSE-WAIT，累积占满 max_connections 后所有新请求 PoolTimeout
+    → 全池瘫痪（2026-09-07 claude-sonnet-5:agg 全天 503 事故根因）。
+    仅对真正的 httpx 响应调用 aclose；测试注入的 str/fake 静默跳过。
+    异常吞掉（旁路清理，绝不影响重试主链路）。
+    """
+    aclose = getattr(result, "aclose", None)
+    if aclose is None:
+        return
+    try:
+        await aclose()
+    except Exception:  # noqa: BLE001 - 旁路清理，绝不影响主链路
+        pass
+
+
 # 聚合网关失败分类表（状态码严格优先于文本）。
 # 命中此表的状态码直接返回对应分类，绝不回退到文本判断。
 _HTTP_STATUS_CLASSIFICATION: dict[int, str] = {
-    400: "retry_other_or_fallback",  # 400 often model-specific (e.g. reasoning_content), fallback may succeed
-    401: "retry_other_or_fallback",
-    402: "retry_other_or_fallback",
-    403: "retry_other_or_fallback",
+    # 400/401/403 = 客户端侧/凭据/权限(WAF) 类问题：换端点重试即可，**绝不熔断**。
+    # 403 在 opencode-zen(8093) 上是 WAF 间歇性拦截（16s 级慢响应后 403），属瞬时故障；
+    # 旧实现把它当凭据类熔断，会把整个端口从所有虚拟模型里摘掉 300s，误伤面极大。
+    400: "retry_other",  # 400 often model-specific (e.g. reasoning_content), fallback may succeed
+    401: "retry_other",
+    402: "retry_other_or_fallback",  # 402 = 付费/欠费，是唯一按状态码熔断的
+    403: "retry_other",
     404: "pass_through_to_client",
     408: "retry_same",
     422: "pass_through_to_client",
@@ -65,6 +91,9 @@ class PoolMember:
     port: int
     model: str
     weight: float
+    # 可选思考等级（对齐 opencode --variant / OpenAI reasoning_effort）：
+    # None = default，聚合层不干预客户端自带的思考等级；非空则转发时强制覆盖。
+    variant: str | None = None
     raw: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -188,7 +217,17 @@ class AggregatorEngine:
 
     @staticmethod
     def _build_member(m: dict, default_weight: float) -> PoolMember:
-        return PoolMember(port=m["port"], model=m["model"], weight=m.get("weight", default_weight), raw=m)
+        # variant 归一化：缺失 / 非字符串 / 空串 / 纯空白 → None（default 不干预）；
+        # 其余 strip 后作为思考等级下发给下游。
+        raw_variant = m.get("variant")
+        variant = raw_variant.strip() if isinstance(raw_variant, str) and raw_variant.strip() else None
+        return PoolMember(
+            port=m["port"],
+            model=m["model"],
+            weight=m.get("weight", default_weight),
+            variant=variant,
+            raw=m,
+        )
 
     # ─── 查询 ───
 
@@ -317,6 +356,9 @@ class AggregatorEngine:
         """
         if status_code is not None and 200 <= status_code < 300:
             return "success"
+        # 400 over capacity 是上游瞬时过载（与 429 同语义），绝不熔断，只换端点重试
+        if status_code == 400 and body_text and "over capacity" in body_text.lower():
+            return "retry_same"
         if status_code is not None and status_code in _HTTP_STATUS_CLASSIFICATION:
             return _HTTP_STATUS_CLASSIFICATION[status_code]
         fn = quota_error_fn if quota_error_fn is not None else self.quota_error
@@ -377,6 +419,13 @@ class AggregatorEngine:
                 last_error = e
                 tried_ports.add(member.port)
                 self.note_request(member, "err", (self._clock() - start) * 1000, vm_id=virtual_model_id)
+                import server as _srv
+
+                _srv.logger.warning(
+                    f"[aggregator] member request failed (pool=default): "
+                    f"port={member.port} model={member.model} vm={virtual_model_id} "
+                    f"attempt={attempt_no}: {type(e).__name__}: {e}"
+                )
                 continue
 
             latency_ms = (self._clock() - start) * 1000
@@ -398,7 +447,21 @@ class AggregatorEngine:
                     self._set_sticky(virtual_model_id, session_id, member)
                 return member, result
 
-            # A. 凭据/配额类失败：熔断该端口 + 换端点
+            # A0. 400/401/403 客户端·凭据·权限(WAF) 类：换端点重试，但**绝不熔断**。
+            # 熔断只保留给真正的欠费（402 或配额文本命中），见下方 A 分支。
+            if classification == "retry_other":
+                reason = (
+                    _RETRY_OTHER_REASONS.get(status_code, "client_error")
+                    if isinstance(status_code, int)
+                    else "client_error"
+                )
+                tried_ports.add(member.port)
+                self.note_request(member, "err", latency_ms, error_type=reason, vm_id=virtual_model_id)
+                last_error = RuntimeError(f"{reason} on port {member.port}")
+                await _discard_response(result)
+                continue
+
+            # A. 欠费/配额耗尽类：熔断该端口 + 换端点
             if classification == "retry_other_or_fallback":
                 reason = (
                     _RETRY_OTHER_REASONS.get(status_code, "quota_text")
@@ -409,15 +472,18 @@ class AggregatorEngine:
                 self.trip(member.port, reason)
                 self.note_request(member, "err", latency_ms, error_type=reason, vm_id=virtual_model_id)
                 last_error = RuntimeError(f"{reason} on port {member.port}")
+                await _discard_response(result)
                 continue
 
             if classification == "retry_same":
-                # B1. 429 账号级限流：立刻换端点，但绝不熔断
-                #     （限流会自行恢复，trip 300s 会误伤共享该端口的其他虚拟模型/会话）
-                if status_code == 429:
+                # B1. 429 账号级限流 / 400 over capacity：立刻换端点，但绝不熔断
+                #     （限流/瞬时过载会自行恢复，trip 300s 会误伤共享该端口的其他虚拟模型/会话）
+                if status_code == 429 or status_code == 400:
+                    err_type = "429_rate_limit" if status_code == 429 else "400_over_capacity"
                     tried_ports.add(member.port)
-                    self.note_request(member, "err", latency_ms, error_type="429_rate_limit", vm_id=virtual_model_id)
-                    last_error = RuntimeError(f"429_rate_limit on port {member.port}")
+                    self.note_request(member, "err", latency_ms, error_type=err_type, vm_id=virtual_model_id)
+                    last_error = RuntimeError(f"{err_type} on port {member.port}")
+                    await _discard_response(result)
                     continue
 
                 # B2. 408/5xx 网络抖动：同端点重试一次，仍失败才换端点；全程不熔断
@@ -429,10 +495,12 @@ class AggregatorEngine:
                     tried_ports.discard(member.port)
                     candidates_order.insert(0, member)
                     self.note_request(member, "err", latency_ms, error_type=f"{status_code}_transient", vm_id=virtual_model_id)
+                    await _discard_response(result)
                     continue
                 tried_ports.add(member.port)
                 self.note_request(member, "err", latency_ms, error_type="5xx_persistent", vm_id=virtual_model_id)
                 last_error = RuntimeError(f"5xx_persistent on port {member.port}")
+                await _discard_response(result)
                 continue
 
             # C. pass_through_to_client / unclassified：不重试、不换端点、不熔断
@@ -478,6 +546,13 @@ class AggregatorEngine:
                     last_error = e
                     fb_tried.add(member.port)
                     self.note_request(member, "err", (self._clock() - start) * 1000, vm_id=virtual_model_id)
+                    import server as _srv
+
+                    _srv.logger.warning(
+                        f"[aggregator] member request failed (pool=fallback): "
+                        f"port={member.port} model={member.model} vm={virtual_model_id} "
+                        f"attempt={attempt_no}: {type(e).__name__}: {e}"
+                    )
                     continue
 
                 latency_ms = (self._clock() - start) * 1000
@@ -496,7 +571,21 @@ class AggregatorEngine:
                     self.note_request(member, "degraded", latency_ms, vm_id=virtual_model_id)
                     return member, result
 
-                # A. 凭据/配额类失败：熔断该端口 + 换端点
+                # A0. 400/401/403 客户端·凭据·权限(WAF) 类：换端点，但**绝不熔断**
+                # （与默认池同语义：熔断只留给 402 / 配额文本）
+                if classification == "retry_other":
+                    reason = (
+                        _RETRY_OTHER_REASONS.get(status_code, "client_error")
+                        if isinstance(status_code, int)
+                        else "client_error"
+                    )
+                    fb_tried.add(member.port)
+                    self.note_request(member, "err", latency_ms, error_type=reason, vm_id=virtual_model_id)
+                    last_error = RuntimeError(f"{reason} on port {member.port}")
+                    await _discard_response(result)
+                    continue
+
+                # A. 欠费/配额耗尽类：熔断该端口 + 换端点
                 if classification == "retry_other_or_fallback":
                     reason = (
                         _RETRY_OTHER_REASONS.get(status_code, "quota_text")
@@ -507,6 +596,7 @@ class AggregatorEngine:
                     self.trip(member.port, reason)
                     self.note_request(member, "err", latency_ms, error_type=reason, vm_id=virtual_model_id)
                     last_error = RuntimeError(f"{reason} on port {member.port}")
+                    await _discard_response(result)
                     continue
 
                 if classification == "retry_same":
@@ -515,6 +605,7 @@ class AggregatorEngine:
                         fb_tried.add(member.port)
                         self.note_request(member, "err", latency_ms, error_type="429_rate_limit", vm_id=virtual_model_id)
                         last_error = RuntimeError(f"429_rate_limit on port {member.port}")
+                        await _discard_response(result)
                         continue
 
                     # B2. 408/5xx 网络抖动：同端点重试一次，仍失败才换端点；全程不熔断
@@ -524,10 +615,12 @@ class AggregatorEngine:
                         fb_tried.discard(member.port)
                         fb_candidates_order.insert(0, member)
                         self.note_request(member, "err", latency_ms, error_type=f"{status_code}_transient", vm_id=virtual_model_id)
+                        await _discard_response(result)
                         continue
                     fb_tried.add(member.port)
                     self.note_request(member, "err", latency_ms, error_type="5xx_persistent", vm_id=virtual_model_id)
                     last_error = RuntimeError(f"5xx_persistent on port {member.port}")
+                    await _discard_response(result)
                     continue
 
                 # C. pass_through_to_client / unclassified：不重试、不换端点、不熔断
