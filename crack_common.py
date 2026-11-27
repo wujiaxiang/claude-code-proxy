@@ -9,7 +9,7 @@ dashboard 通过 `GET /api/crack/{label}/status` 调用，返回：
     "extra":   {...}   # 各网关自定义（如账户名/region）
   }
 
-设计目标：未来 codebuddy / qclaw 的签到、额度查询也挂到这里，统一在 dashboard 展示。
+设计目标：未来其他网关的签到、额度查询也挂到这里，统一在 dashboard 展示。
 """
 from __future__ import annotations
 
@@ -201,25 +201,23 @@ def trae_status(token: str, refresh_token: str = "") -> dict:
 # ── 破解网关状态查询注册表 ──
 # handler 签名约定：
 #   标准：handler(token: str, refresh_token: str = "") -> dict
-#   多字段（qclaw 需要 guid/userId/jwt/device 等多个 secrets）：handler(secrets: dict) -> dict
+#   多字段（需多个 secrets 字段的网关）：handler(secrets: dict) -> dict
 # 通过 HANDLER_TAKES_SECRETS 标记。
 CRACK_STATUS_HANDLERS = {
     "trae-work": trae_status,
     "codebuddy": None,   # 延迟导入（crack_codebuddy_q 依赖 httpx）
     "copilot":   None,   # 延迟导入（个人版，api.github.com）
     "copilot-enterprise": None,  # 延迟导入（企业版 GHE，api.bmw.ghe.com）
-    "qclaw":     None,   # 延迟导入
 }
 
 # 这些 handler 接收完整 secrets dict（而非单一 token）
-HANDLER_TAKES_SECRETS = {"qclaw"}
+HANDLER_TAKES_SECRETS = set()
 
 # label → 状态查询函数名（延迟导入后映射到模块属性）
 _HANDLER_FUNC = {
     "codebuddy": "codebuddy_status",
     "copilot": "copilot_personal_status",
     "copilot-enterprise": "copilot_status",
-    "qclaw": "qclaw_status",
 }
 
 
@@ -231,7 +229,6 @@ def _import_handler(label: str):
         "codebuddy": ("crack_codebuddy_q", "codebuddy_status"),
         "copilot": ("crack_copilot_q", "copilot_personal_status"),
         "copilot-enterprise": ("crack_copilot_q", "copilot_status"),
-        "qclaw": ("crack_qclaw_q", "qclaw_status"),
     }.get(label, (None, None))
     if mod_name:
         if not func_name:
@@ -266,37 +263,6 @@ CREDENTIAL_SCHEMAS = {
              "pattern": r"^gho_[A-Za-z0-9]{20,}$", "placeholder": "gho_xxxx..."},
         ],
         "jsonImportMapping": {"token": "copilot_personal_token"},
-        "readonlyFields": [],
-    },
-    "qclaw": {
-        "displayName": "QClaw",
-        # 最小原则：LLM 转发只需 api_key；其余字段为积分/额度查询增强，缺省时状态区显示降级提示
-        "minimumNote": "仅填 API Key 即可正常代理；其余字段用于积分/额度查询（可从 QClaw 客户端自动提取）",
-        "fields": [
-            {"key": "qclaw_api_key", "label": "API Key", "type": "password", "required": True,
-             "hint": "sk- 前缀，LLM 网关认证（必填，仅此字段即可正常代理）",
-             "pattern": r"^sk-[A-Za-z0-9]+$", "placeholder": "sk-xxx..."},
-            {"key": "qclaw_openclaw_token", "label": "OpenClaw JWT（可选）", "type": "password", "required": False,
-             "hint": "jprx 业务网关 X-OpenClaw-Token，HS256 JWT，用于积分查询",
-             "pattern": r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$", "placeholder": ""},
-            {"key": "qclaw_guid", "label": "GUID（可选）", "type": "text", "required": False,
-             "hint": "设备 GUID（X-Guid 头），用于积分查询",
-             "pattern": r"^[0-9a-fA-F-]{8,}$", "placeholder": ""},
-            {"key": "qclaw_user_id", "label": "User ID（可选）", "type": "text", "required": False,
-             "hint": "QClaw 账号 ID（X-Account 头），用于积分查询",
-             "pattern": r"^\d+$", "placeholder": ""},
-            {"key": "qclaw_device_token", "label": "Device Token（可选）", "type": "password", "required": False,
-             "hint": "X-Qclaw-DeviceToken，设备绑定令牌，用于积分查询",
-             "pattern": None, "placeholder": ""},
-            {"key": "qclaw_login_key", "label": "Login Key（可选）", "type": "password", "required": False,
-             "hint": "X-Token 头，新版 QClaw 已无此字段，留空即可",
-             "pattern": None, "placeholder": ""},
-        ],
-        "jsonImportMapping": {
-            "api_key": "qclaw_api_key", "openclaw_token": "qclaw_openclaw_token",
-            "guid": "qclaw_guid", "userId": "qclaw_user_id",
-            "device_token": "qclaw_device_token", "login_key": "qclaw_login_key",
-        },
         "readonlyFields": [],
     },
     "codebuddy": {
@@ -341,7 +307,6 @@ CREDENTIAL_SCHEMAS = {
 _GATEWAY_CAPABILITIES = {
     "trae-work":          {"hasCheckin": True,  "hasRefresh": True},
     "codebuddy":          {"hasCheckin": True,  "hasRefresh": True},
-    "qclaw":              {"hasCheckin": False, "hasRefresh": False},
     "copilot-enterprise": {"hasCheckin": False, "hasRefresh": False},
     "copilot":            {"hasCheckin": False, "hasRefresh": False},
 }
@@ -351,7 +316,6 @@ _ACCOUNT_EXTRACTORS = {
     "copilot-enterprise": lambda s: s.get("extra", {}).get("login", ""),
     "copilot":           lambda s: s.get("extra", {}).get("login", ""),
     "codebuddy":         lambda s: s.get("extra", {}).get("nickname", ""),
-    "qclaw":             lambda s: s.get("extra", {}).get("nickname", "") or s.get("extra", {}).get("userId", ""),
     "trae-work":         lambda s: s.get("extra", {}).get("nickname", "") or s.get("extra", {}).get("userId", ""),
 }
 
@@ -359,7 +323,6 @@ _ACCOUNT_EXTRACTORS = {
 _GATEWAY_DISPLAY_NAMES = {
     "copilot-enterprise": "Copilot 企业版",
     "copilot": "Copilot 个人版",
-    "qclaw": "QClaw",
     "codebuddy": "CodeBuddy",
     "trae-work": "Trae Work",
 }
@@ -397,11 +360,7 @@ def get_crack_status(label: str, secrets: dict) -> dict:
     # copilot（个人版）的 token 存在 copilot_personal_token
     elif label == "copilot":
         token = secrets.get("copilot_personal_token", "")
-    # qclaw 需要多个 secrets 字段，token 判定用 qclaw_api_key
-    if label == "qclaw":
-        if not (secrets.get("qclaw_api_key") or secrets.get("qclaw_openclaw_token")):
-            return {"label": label, "supported": True, "configured": False, "message": "qclaw 认证未配置"}
-    elif not token:
+    if not token:
         return {"label": label, "supported": True, "configured": False, "message": "token 未配置"}
     try:
         if label in HANDLER_TAKES_SECRETS:

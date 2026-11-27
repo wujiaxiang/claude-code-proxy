@@ -45,7 +45,6 @@ handler 内部吞异常时，把错误写进 result 的子 dict（如 `{"error":
   codebuddy  : Buddy加油站每日签到（100积分）+ 成长任务领取 + token 到期前刷新
                （槽1 仅剩余<2天时兜底：槽1 凭据链归 CodeBuddy CLI，代理侧只读同步器
                 负责灌进 secrets.json；cron 每天刷槽1 会与 CLI 抢轮换链。槽2 起仍 <30 天）
-  qclaw      : 无签到（积分自动发放）；仅校验 jwt 有效期
   copilot    : 企业 seat 无限额度，无签到无刷新
 
   注：codebuddy 与 WorkBuddy 共用同一套用户体系，codebuddy_token 可直接调
@@ -407,25 +406,6 @@ def _codebuddy_refresh_single(secrets: dict, acct: dict, out: list[str]) -> bool
         return False
 
 
-def daily_qclaw(secrets: dict, out: list[str], secrets_path: Path | None = None) -> dict:
-    """QClaw：无独立签到（积分自动发放）；校验 jwt 有效期。"""
-    result: dict[str, object] = {"status": None}
-    jwt = secrets.get("qclaw_openclaw_token", "")
-    if not (secrets.get("qclaw_api_key") or jwt):
-        _log("  ⏭️  qclaw: 无 qclaw 认证，跳过", out)
-        return result
-    try:
-        import crack_qclaw_q as qc
-        st = qc.qclaw_status(secrets)
-        exp = st.get("refresh", {}).get("tokenExpireAt")
-        result["status"] = {"jwtExpireAt": exp}
-        _log(f"  ✅ qclaw: jwt 有效期 {exp or '未知'}（无签到机制，积分自动发放）", out)
-    except Exception as e:
-        result["status"] = {"error": str(e)[:200]}
-        _log(f"  ❌ qclaw: 状态查询异常 {e}", out)
-    return result
-
-
 def daily_copilot(secrets: dict, out: list[str], personal: bool = False) -> dict:
     """Copilot：确认 token 有效（企业版或个人版，无签到无刷新）。"""
     result: dict[str, object] = {"status": None}
@@ -453,7 +433,6 @@ def daily_copilot(secrets: dict, out: list[str], personal: bool = False) -> dict
 DAILY_HANDLERS = {
     "trae-work": daily_traework,
     "codebuddy": daily_codebuddy,
-    "qclaw":     daily_qclaw,
     "copilot-enterprise": lambda s, o, p=None: daily_copilot(s, o, personal=False),
     "copilot":   lambda s, o, p=None: daily_copilot(s, o, personal=True),
 }
@@ -497,7 +476,7 @@ def main() -> int:
             continue
         _log(f"── {label} ──", out)
         # 失败重试一次（签到类任务失败当天就错过，网络抖动值得重试）。
-        # 各 handler 均为幂等：trae-work/codebuddy 先查状态再领取，qclaw/copilot 只读校验。
+        # 各 handler 均为幂等：trae-work/codebuddy 先查状态再领取，copilot 只读校验。
         for attempt in (1, 2):
             try:
                 # 每次尝试都从磁盘重读 secrets：上一轮 handler 可能已把刷新后的

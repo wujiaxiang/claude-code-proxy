@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Debug tool conversion by directly testing QClaw with different formats."""
-import json, httpx
+"""Debug tool conversion by probing an OpenAI-compatible endpoint with different formats."""
+import json, os
 
-QCLAW_URL = "http://127.0.0.1:19000/proxy/llm/chat/completions"
+import httpx
+
+LLM_URL = os.environ.get("DEBUG_LLM_URL", "http://127.0.0.1:8082/v1/chat/completions")
 HEADERS = {
     "Content-Type": "application/json",
-    "Authorization": "Bearer __QCLAW_AUTH_GATEWAY_MANAGED__",
-    "User-Agent": "OpenAI/JS 6.39.1",
-    "x-agent-id": "main",
+    "Authorization": f"Bearer {os.environ.get('DEBUG_LLM_KEY', 'dummy')}",
 }
-MODEL = "pool-deepseek-v4-pro"
+MODEL = os.environ.get("DEBUG_LLM_MODEL", "gpt-4o-mini")
 
 def test(title, body):
     print(f"\n{'='*60}")
     print(f"TEST: {title}")
     print(f"{'='*60}")
     print("BODY:", json.dumps(body, ensure_ascii=False, indent=2)[:800])
-    resp = httpx.post(QCLAW_URL, json=body, headers=HEADERS, timeout=30)
+    resp = httpx.post(LLM_URL, json=body, headers=HEADERS, timeout=30)
     d = resp.json()
     msg = d.get("choices", [{}])[0].get("message", {})
     content = msg.get("content", "")

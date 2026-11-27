@@ -11,7 +11,7 @@
 
 行为约定：
   - 只迁移 .env 中**存在且在映射表内**的键；其余键不动（server 段保留现有值/默认值）
-  - 私密凭据（COPILOT_GHE_TOKEN / QCLAW_API_KEY 等）不迁移——归 secrets.json
+  - 私密凭据（COPILOT_GHE_TOKEN 等）不迁移——归 secrets.json
   - 写回前把 .env 备份为 .env.bak（shutil.copy2 保留 mtime）
   - **不删除 .env**，最终删除由用户/部署脚本决定
   - 幂等：.env 不存在 → 提示 nothing to migrate 退出 0；重复运行只是把相同值再写一遍
@@ -56,7 +56,6 @@ def _as_int(raw: str) -> int:
 #   COPILOT_BIG_MODEL / COPILOT_MEDIUM_MODEL / COPILOT_SMALL_MODEL
 #                                            （server.copilot 已删，从 copilot target 推导）
 #   BIG_MODEL / MEDIUM_MODEL / SMALL_MODEL   （server.legacyModels 已删，validator 已退化）
-#   QCLAW_BASE_URL                           （server.qclaw 已删，从 8085 target 推导）
 # 它们若仍存在于旧 .env，会被归入下方「忽略」清单打印，不写入配置。
 _MAPPINGS = (
     ("ANTHROPIC_PORT", ("listenPort",), _as_int),
