@@ -417,4 +417,35 @@ def get_crack_status(label: str, secrets: dict) -> dict:
     status["account"] = _ACCOUNT_EXTRACTORS.get(label, lambda s: "")(status) or "—"
     status["capabilities"] = _GATEWAY_CAPABILITIES.get(label, {"hasCheckin": False, "hasRefresh": False})
     status["lastDailyRun"] = _read_last_daily_run()
+
+    # ── CodeBuddy 多账号支持：检测额外槽位并聚合 ──
+    if label == "codebuddy":
+        _import_handler("codebuddy")
+        cb_handler = CRACK_STATUS_HANDLERS.get("codebuddy")
+        if cb_handler:
+            accounts = []
+            # slot 1 已在上面查好
+            status["slot"] = 1
+            accounts.append(status.copy())
+            # 检查额外槽位
+            slot = 2
+            while True:
+                t = secrets.get(f"codebuddy_token_{slot}", "")
+                if not t:
+                    break
+                rt = secrets.get(f"codebuddy_refresh_token_{slot}", "")
+                try:
+                    st2 = cb_handler(t, rt)
+                    st2.update({"label": label, "supported": True, "configured": True})
+                    st2["displayName"] = _GATEWAY_DISPLAY_NAMES.get(label, label)
+                    st2["account"] = _ACCOUNT_EXTRACTORS.get(label, lambda s: "")(st2) or "—"
+                    st2["capabilities"] = _GATEWAY_CAPABILITIES.get(label, {"hasCheckin": False, "hasRefresh": False})
+                    st2["lastDailyRun"] = _read_last_daily_run()
+                    st2["slot"] = slot
+                    accounts.append(st2)
+                except Exception as e:
+                    accounts.append({"slot": slot, "error": str(e)[:200], "label": label})
+                slot += 1
+            if len(accounts) > 1:
+                status["accounts"] = accounts
     return status

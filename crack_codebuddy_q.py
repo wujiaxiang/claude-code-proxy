@@ -6,13 +6,25 @@
 - 用量通知：POST /v2/billing/meter/get-dosage-notify → dosageNotifyCode（0=无告警，无明细字段）
 - 请求级用量：POST /billing/meter/get-user-request-usage → 每次请求扣费明细
 - 账号：GET /v2/accounts → uid / nickname
-- 签到/成长计划（CodeBuddy 无独立"每日签到"按钮接口，打卡体系=成长计划）：
+- 签到（Buddy加油站，每日 100 积分，2026-10-10 本机实测）：
+    POST /v2/billing/meter/checkin-activity-status → 签到状态（连续天数/当日积分/赛季）
+    POST /v2/billing/meter/checkin-status          → 旧部署兜底（active=false 表示非本端点）
+    POST /v2/billing/meter/daily-checkin          → 领取当日签到积分
+- 成长计划：
     GET  /v2/activity/growth/profile            → 成长等级/完成数
     GET  /v2/activity/growth/tasks              → 任务列表（reward_credit / accept_status）
     GET  /activity/growth/streak                → 连续打卡天数（7/14/28 天档位）
     GET  /activity/growth/energy                → 能量余额
     POST /activity/growth/tasks/accept          → 接受任务 {task_codes:[...]}
     POST /activity/growth/tasks/{code}/claim    → 领取任务奖励
+
+**WorkBuddy / CodeBuddy 共用同一套用户体系**：`codebuddy_token` 这一个 accessToken 在
+copilot.tencent.com / www.workbuddy.cn / www.codebuddy.cn 三个域上都能直接调签到接口，
+返回同一份 uid/积分数据（已实测三者响应完全一致），无需另存 WorkBuddy 凭据。
+
+**`User-Agent: WorkBuddy` 是必需头**：额度类接口（`/billing/meter/get-user-resource` 等）
+缺失该头时返回 403 `code=10085 请求不合法`；签到/账号/成长类裸 Bearer 也能通。
+故 `_call()` 统一带上 UA（对其他端点无害，已逐个实测）。
 
 endpoint：默认 https://copilot.tencent.com（本机 CLI endpoint），失败自动换 https://www.codebuddy.ai。
 依赖：标准库 + httpx（trust_env=False）。
@@ -40,6 +52,18 @@ API_GROWTH_TASKS_ACCEPT = "/activity/growth/tasks/accept"
 API_GROWTH_STREAK = "/activity/growth/streak"
 API_GROWTH_ENERGY = "/activity/growth/energy"
 
+# ── 签到（Buddy加油站）───────────────────────────────────────────────────────
+# 与 WorkBuddy 共用用户体系：同一个 accessToken 在三个域上都能用（已实测响应一致）。
+# 与上面的额度接口分开定义 base 列表：签到只在国内三域上验证过，不去打扰国际站。
+CHECKIN_BASE_URLS = ["https://copilot.tencent.com",
+                     "https://www.workbuddy.cn",
+                     "https://www.codebuddy.cn"]
+API_CHECKIN_STATUS = "/v2/billing/meter/checkin-activity-status"
+API_CHECKIN_STATUS_LEGACY = "/v2/billing/meter/checkin-status"
+API_DAILY_CHECKIN = "/v2/billing/meter/daily-checkin"
+# 重复签到的业务码：实测 HTTP 400 + {"code":10001,"msg":"今天已签到，请明天再来"}
+CHECKIN_ALREADY_CODE = 10001
+
 
 def _jwt_exp(token: str):
     """解析 JWT payload 的 exp，返回 datetime 或 None（参考 crack_common._jwt_exp）。"""
@@ -62,15 +86,21 @@ def _new_client() -> httpx.Client:
 
 
 def _call(method: str, path: str, token: str, body: dict | None = None,
-          params: dict | None = None) -> tuple[str, dict, int]:
-    """按 BASE_URLS 顺序尝试调用，返回 (base_url, json, http_status)。
+          params: dict | None = None,
+          bases: list[str] | None = None) -> tuple[str, dict, int]:
+    """按 bases 顺序尝试调用，返回 (base_url, json, http_status)。
 
-    首 base 若连接失败/401/404/超时则换下一个；两套都失败抛异常。
+    首 base 若连接失败/401/404/超时则换下一个；全部失败抛异常。
+    bases 缺省用 BASE_URLS（额度类）；签到类传 CHECKIN_BASE_URLS。
     """
-    last_err: Exception | None = None
-    for base in BASE_URLS:
+    # ⚠️ User-Agent 必须发：`/billing/meter/get-user-resource` 等额度类接口缺失该头时
+    # 返回 403 {"code":10085,"msg":"请求不合法"}（实测：其他端点裸 Bearer 也能通，
+    # 唯独额度类要 UA）。缺它会让 dashboard 额度区一直报错。
+    errors: list[str] = []
+    for base in (bases or BASE_URLS):
         try:
-            headers = {"Authorization": f"Bearer {token}"}
+            headers = {"Authorization": f"Bearer {token}",
+                       "User-Agent": "WorkBuddy"}
             kwargs = {"params": params, "headers": headers}
             if body is not None:
                 headers["Content-Type"] = "application/json"
@@ -82,22 +112,34 @@ def _call(method: str, path: str, token: str, body: dict | None = None,
                 data = {"raw": resp.text[:200]}
             if resp.status_code in (401, 403, 404) or isinstance(data, dict) and data.get("code") in (401, 404, 12403):
                 # 该 base 不认此 token（如 www.codebuddy.ai 对 IOA token 直接 401）
-                last_err = RuntimeError(f"{base}{path} -> HTTP {resp.status_code}: {str(data)[:120]}")
+                errors.append(f"{base}{path} -> HTTP {resp.status_code}: {str(data)[:120]}")
                 continue
             return base, data, resp.status_code
         except Exception as e:  # 网络/DNS/超时等
-            last_err = e
+            errors.append(f"{base}{path} -> {type(e).__name__}: {str(e)[:120]}")
             continue
-    raise RuntimeError(f"all endpoints failed for {path}: {last_err}")
+    # 汇总每个 base 的失败原因而不是只报最后一个：曾出现"最后一个 base 超时"把
+    # 前面 base 的 403 code=10085（缺 UA 的真因）整个盖掉，排查时被误导成网络问题。
+    raise RuntimeError(f"all endpoints failed for {path}: " + " | ".join(errors))
 
 
 # ── 额度 ──
 def codebuddy_quota(token: str) -> list:
-    """CodeBuddy 资源包额度明细（credits）。
+    """CodeBuddy 资源包额度明细（credits，口径 = **当前计费周期**）。
 
-    响应结构：{data:{Response:{Data:{TotalCount, TotalDosage, Accounts:[...]}}}}
-    每个 Account 字段：PackageName / CapacitySize(limit) / CapacityUsed(used)
-        / CapacityRemain / CycleStartTime / CycleEndTime(expireAt) / CapacityUnit / ProductName。
+    响应结构：{data:{Response:{Data:{Accounts:[...]}}}}
+
+    上游每个资源包有两套口径字段，**混用会算出自相矛盾的数字**（已实测踩坑）：
+      - `CapacitySize / CapacityRemain / CapacityUsed` —— 资源包**终身**累计
+        （例：CapacitySize=500、CapacityUsed=0、CapacityRemain=500，整包没被动过）
+      - `CycleCapacitySize / CycleCapacityRemain / CycleCapacityUsed` —— **当前周期**
+        （例：Size=500、Used=256、Remain=243.59，本周期已用一半）
+    旧实现取 limit/remain 用终身字段、used 用周期字段，dashboard 于是显示
+    "256 / 500（剩 500）"——已用量超过剩余量，完全不可读。
+
+    现统一取 Cycle*（配 CycleStartTime/CycleEndTime，正好是 dashboard 算
+    "使用速度 / 约 N 天耗尽"所需的同一口径），并优先用 *Precise 变体（浮点精确值，
+    UsedPrecise + RemainPrecise = SizePrecise）；缺省才回落到终身字段。
     """
     _, data, _ = _call("POST", API_USER_RESOURCE, token, body={})
     if not data or data.get("code") != 0:
@@ -105,12 +147,30 @@ def codebuddy_quota(token: str) -> list:
     accounts = (data.get("data", {}).get("Response", {}).get("Data", {})).get("Accounts", []) or []
     packs = []
     for a in accounts:
-        used = a.get("CycleCapacityUsed") if a.get("CycleCapacityUsed") is not None else a.get("CapacityUsed")
+        # 口径：先周期（含精确变体），再终身兜底。两套字段绝不混用。
+        def _pick(*keys):
+            for k in keys:
+                v = a.get(k)
+                if v is not None:
+                    return v
+            return None
+        # 上游把数字当**字符串**下发（"500" / "256.40999988"），且 *Precise 带浮点噪声。
+        # 这里转成真数字并抹掉精度毛刺（如 256.40999988 → 256.41），否则
+        # used + remain ≠ limit，任何算术校验或跨语言消费都会踩坑。
+        def _num(*keys):
+            v = _pick(*keys)
+            if v is None or v == "":
+                return None
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return int(f) if f.is_integer() else round(f, 2)
         packs.append({
             "name": a.get("PackageName") or a.get("ProductName") or "积分包",
-            "limit": a.get("CapacitySize"),
-            "used": used,
-            "remain": a.get("CapacityRemain"),
+            "limit": _num("CycleCapacitySizePrecise", "CycleCapacitySize", "CapacitySizePrecise", "CapacitySize"),
+            "used": _num("CycleCapacityUsedPrecise", "CycleCapacityUsed", "CapacityUsedPrecise", "CapacityUsed"),
+            "remain": _num("CycleCapacityRemainPrecise", "CycleCapacityRemain", "CapacityRemainPrecise", "CapacityRemain"),
             "unit": a.get("CapacityUnit") or "credits",
             "cycleStart": a.get("CycleStartTime"),
             "expireAt": a.get("CycleEndTime"),
@@ -121,16 +181,80 @@ def codebuddy_quota(token: str) -> list:
 
 
 # ── 签到 / 成长计划 ──
-def codebuddy_checkin(token: str) -> dict:
-    """CodeBuddy 打卡/成长状态。
+def codebuddy_checkin_status(token: str) -> dict:
+    """Buddy加油站 每日签到状态（纯查询，不产生副作用）。
 
-    CodeBuddy 无独立"每日签到"按钮式接口；积分靠每日自动发放 + 成长计划任务领取。
-    '打卡' 体系 = 成长计划：连续天数 streak + 任务奖励（credit）。此处如实上报。
+    端点选择有一个坑：activity-status 与旧版 checkin-status **都返回 HTTP 200 + code=0**，
+    区分靠的是 body 里的 data.active（实测旧端点 active=false 且所有数值全 0）。
+    所以回退判据必须是 active，不能照抄"仅 404/405 才回退"的通用写法——
+    那样会在旧部署上永远读到全 0 的死端点，还以为"今天没签到"从而重复领取。
+    """
+    errors = []
+    for path in (API_CHECKIN_STATUS, API_CHECKIN_STATUS_LEGACY):
+        try:
+            base, data, http = _call("POST", path, token, body={}, bases=CHECKIN_BASE_URLS)
+        except Exception as e:
+            errors.append(f"{path}: {e}")
+            continue
+        d = (data or {}).get("data") or {}
+        if not d.get("active"):
+            errors.append(f"{path}: active=false")
+            continue
+        return {
+            "endpoint": f"{base}{path}",
+            "checkedIn": d.get("today_checked_in") in (True, 1),
+            "credits": d.get("today_credit"),       # 当日实际到账
+            "dailyCredit": d.get("daily_credit"),   # 当日应得（未签到时也是 100）
+            "streakDays": d.get("streak_days"),
+            "streakBonusCredit": d.get("streak_bonus_credit"),
+            "totalCredits": d.get("total_credits"),  # ⚠️ 赛季内累计，不是终身余额
+            "season": d.get("season"),
+            "seasonStart": d.get("start_time"),
+            "seasonEnd": d.get("end_time"),
+            "themeName": d.get("theme_name"),
+            "checkinDates": d.get("checkin_dates"),
+            "weekCheckinDays": d.get("week_checkin_days"),
+            "weekProgress": d.get("week_progress"),
+        }
+    raise RuntimeError("签到状态查询失败（活动可能已下线）: " + "; ".join(errors))
+
+
+def codebuddy_claim_checkin(token: str) -> dict:
+    """领取当日签到积分。幂等：已签到时返回 ok=True / already=True。
+
+    实测重复领取 = HTTP 400 + {"code":10001,"msg":"今天已签到，请明天再来"}，
+    这是成功语义而非错误——crack_daily 重试不会因此判失败。
+    """
+    base, data, http = _call("POST", API_DAILY_CHECKIN, token, body={}, bases=CHECKIN_BASE_URLS)
+    code = (data or {}).get("code")
+    msg = str((data or {}).get("msg") or "")
+    already = code == CHECKIN_ALREADY_CODE or "已签到" in msg or "already checked" in msg.lower()
+    ok = already or (http == 200 and code in (None, 0))
+    d = (data or {}).get("data") or {}
+    return {"ok": ok, "already": already, "code": code, "msg": msg, "http": http,
+            "base": base, "credits": d.get("today_credit") or d.get("credit"),
+            "streakDays": d.get("streak_days")}
+
+
+def codebuddy_checkin(token: str) -> dict:
+    """CodeBuddy 签到/成长状态（dashboard 展示用）。
+
+    checkedIn / credits 直接来自真实的签到状态接口（不是成长计划的代理指标），
+    成长计划数据作为附加字段带上。
     """
     result = {"enabled": True, "checkedIn": False, "credits": None, "message": ""}
     errors = []
 
-    # 成长 profile
+    try:
+        result.update(codebuddy_checkin_status(token))
+        result["message"] = (
+            f"Buddy加油站每日签到（{'已签到' if result['checkedIn'] else '今日未签'}，"
+            f"连续 {result.get('streakDays')} 天，当日 {result.get('credits')} 积分，"
+            f"赛季 {result.get('season')} {result.get('seasonStart')}~{result.get('seasonEnd')}）。")
+    except Exception as e:
+        errors.append(f"checkin: {e}")
+
+    # 成长 profile（附加信息，失败不影响签到展示）
     try:
         _, profile, _ = _call("GET", API_GROWTH_PROFILE, token)
         p = (profile or {}).get("data", {}) or {}
@@ -140,24 +264,15 @@ def codebuddy_checkin(token: str) -> dict:
     except Exception as e:
         errors.append(f"profile: {e}")
 
-    # streak（连续打卡）
+    # streak（连续打卡，成长体系口径）
     try:
         _, streak, _ = _call("GET", API_GROWTH_STREAK, token)
         s = ((streak or {}).get("data", {}) or {}).get("streak", {}) or {}
-        result["streakDays"] = s.get("days")
-        result["streakNextTier"] = s.get("next_tier")
-        result["streakNextTierRemaining"] = s.get("next_tier_remaining")
+        result["growthStreakDays"] = s.get("days")
+        result["growthStreakNextTier"] = s.get("next_tier")
+        result["growthStreakNextTierRemaining"] = s.get("next_tier_remaining")
     except Exception as e:
         errors.append(f"streak: {e}")
-
-    # 能量余额 + 可领取任务奖励汇总
-    try:
-        _, energy, _ = _call("GET", API_GROWTH_ENERGY, token)
-        en = (energy or {}).get("data", {}) or {}
-        result["energy"] = en.get("balance")
-        result["credits"] = en.get("balance")  # 能量余额作为 credits 字段（成长体系内等价激励）
-    except Exception as e:
-        errors.append(f"energy: {e}")
 
     # 任务列表（可领取积分）
     claimable = []
@@ -174,10 +289,8 @@ def codebuddy_checkin(token: str) -> dict:
     except Exception as e:
         errors.append(f"tasks: {e}")
 
-    if claimable:
-        result["checkedIn"] = False  # 有可领取奖励 ≠ 已签到；如实标注
-    result["message"] = ("CodeBuddy 无独立每日签到接口；积分由每日自动发放 + 成长计划任务领取构成，"
-                         "可领取任务奖励见 claimableTasks。" + ("（部分接口异常：" + "; ".join(errors) + "）" if errors else ""))
+    if errors:
+        result["message"] += "（部分接口异常：" + "; ".join(errors) + "）"
     return result
 
 

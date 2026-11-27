@@ -38,10 +38,19 @@ handler 内部吞异常时，把错误写进 result 的子 dict（如 `{"error":
 
 ## 注册表说明（label → 任务函数）
 
-  trae-work  : 每日签到领积分 + access token 剩余<2天时刷新
-  codebuddy  : 成长计划任务领取（claim 可领取奖励）+ token 到期前刷新
+  trae-work  : access token 剩余<2天时先刷新，再每日签到领积分（100 通用积分）
+               （刷新必须在签到之前：token 过期当天先签到会拿到 HTTP 200 + body
+                code=1001，当天积分直接丢失。上游对认证失败**不返 401**，只返 200，
+                所以 body 里 code!=0 也必须判失败，否则 cron 静默 exit 0 无告警）
+  codebuddy  : Buddy加油站每日签到（100积分）+ 成长任务领取 + token 到期前刷新
+               （槽1 仅剩余<2天时兜底：槽1 凭据链归 CodeBuddy CLI，代理侧只读同步器
+                负责灌进 secrets.json；cron 每天刷槽1 会与 CLI 抢轮换链。槽2 起仍 <30 天）
   qclaw      : 无签到（积分自动发放）；仅校验 jwt 有效期
   copilot    : 企业 seat 无限额度，无签到无刷新
+
+  注：codebuddy 与 WorkBuddy 共用同一套用户体系，codebuddy_token 可直接调
+  WorkBuddy 的签到接口（copilot.tencent.com / www.workbuddy.cn / www.codebuddy.cn
+  三域均实测可用），无需为 WorkBuddy 单独存凭据。
 
 ## 用法
 
@@ -83,31 +92,23 @@ def _load_secrets(path: Path) -> dict:
 # ── 网关任务实现（每个网关一个函数，签名统一 daily(secrets, out) -> dict）──
 
 def daily_traework(secrets: dict, out: list[str], secrets_path: Path | None = None) -> dict:
-    """Trae Work：每日签到领积分 + access token 剩余 <2 天时刷新。"""
+    """Trae Work：先刷新 access token（剩余 <2 天），再每日签到领积分。
+
+    顺序判据（2026-11-09 实测，勿再改回签到在前）：签到用的是 access token，
+    token 过期当天若先签到，上游返回 **HTTP 200 + body `code=1001`**（认证失败），
+    当天积分直接错过，而刷新写在签到之后——等于每天把「过期」这件事浪费成
+    「签到失败」。旧实现正是这个顺序，logs/crack_daily.log 里 2026-11-09 的
+    「⚠️ 签到失败 code=1001 → ✅ 刷新成功」就是它。
+    """
     import crack_traework
     result: dict[str, object] = {"checkin": None, "refresh": None}
+    target = Path(secrets_path) if secrets_path else PROJECT_DIR / "secrets.json"
     token = secrets.get("trae_work_token", "")
     if not token:
         _log("  ⏭️  trae-work: 无 trae_work_token，跳过", out)
         return result
-    auth = {"token": token,
-            "refreshToken": secrets.get("trae_work_refresh_token", ""),
-            "userId": secrets.get("trae_work_user_id", "")}
-    try:
-        st = crack_traework.checkin_status(auth)
-        checked = st.get("checked_in", False)
-        if not checked:
-            r = crack_traework.checkin_claim(auth)
-            ok = r.get("code") == 0 or r.get("success") or not r.get("code")
-            result["checkin"] = {"claimed": ok, "resp": str(r)[:200]}
-            _log(f"  ✅ trae-work: 执行签到 claim → {str(r)[:120]}" if ok else f"  ⚠️  trae-work: 签到失败 {str(r)[:120]}", out)
-        else:
-            result["checkin"] = {"claimed": False, "already": True}
-            _log("  ✅ trae-work: 今日已签到", out)
-    except Exception as e:
-        result["checkin"] = {"error": str(e)[:200]}
-        _log(f"  ❌ trae-work: 签到异常 {e}", out)
-    # 刷新逻辑：JWT exp 剩余 < 2 天
+
+    # ── 1) 刷新逻辑：JWT exp 剩余 < 2 天（含已过期，remain 为负）──
     try:
         import base64
         exp = None
@@ -132,16 +133,27 @@ def daily_traework(secrets: dict, out: list[str], secrets_path: Path | None = No
                     try:
                         os.chmod(tmp, 0o600)
                         tmp.write_text(json.dumps(secrets, ensure_ascii=False), encoding="utf-8")
-                        rc = crack_traework.cmd_refresh(tmp, auth)
-                        _log(f"  🔄 trae-work: token 剩 {remain_days:.1f} 天，执行刷新 rc={rc}", out)
+                        rc = crack_traework.cmd_refresh(tmp, {
+                            "token": token,
+                            "refreshToken": secrets.get("trae_work_refresh_token", ""),
+                            "userId": secrets.get("trae_work_user_id", "")})
+                        _log(f"  🔄 trae-work: token 剩 {remain_days:.1f} 天，先刷新再签到 rc={rc}", out)
                         result["refresh"] = {"done": True, "rc": rc}
                         if rc == 0:
                             refreshed = json.loads(tmp.read_text(encoding="utf-8"))
                             if refreshed.get("trae_work_token") != token:
                                 _log("  ✅ trae-work: 刷新成功，token 已更新", out)
-                                target = Path(secrets_path) if secrets_path else PROJECT_DIR / "secrets.json"
                                 with open(target, "w", encoding="utf-8") as f:
                                     json.dump(refreshed, f, ensure_ascii=False, indent=2)
+                                # 签到必须用刷新后的新 token，否则等于白刷新
+                                token = refreshed.get("trae_work_token") or token
+                            else:
+                                _log("  ⚠️  trae-work: 刷新返回同一 token，签到沿用旧值", out)
+                        else:
+                            # 刷新失败 = 凭据链断了，后续签到大概率 1001；必须算失败，
+                            # 触发 main() 的重试与 crontab 的 alert 钩子。
+                            result["refresh"] = {"done": False, "rc": rc,
+                                                 "error": f"cmd_refresh rc={rc}"}
                     finally:
                         tmp.unlink(missing_ok=True)  # 明文凭据不留盘
                 else:
@@ -153,63 +165,174 @@ def daily_traework(secrets: dict, out: list[str], secrets_path: Path | None = No
     except Exception as e:
         result["refresh"] = {"error": str(e)[:200]}
         _log(f"  ❌ trae-work: 刷新异常 {e}", out)
+
+    # ── 2) 签到（用上面可能已更新的 token）──
+    auth = {"token": token,
+            "refreshToken": secrets.get("trae_work_refresh_token", ""),
+            "userId": secrets.get("trae_work_user_id", "")}
+    try:
+        st = crack_traework.checkin_status(auth)
+        # 上游把「签到功能关闭」也用 HTTP 200 返回（enable=false）：没有可领的积分，
+        # 这是产品状态不是故障，不该刷告警。
+        if st.get("enable") is False:
+            result["checkin"] = {"skipped": True, "resp": str(st)[:200]}
+            _log("  ⏭️  trae-work: 上游签到已关闭（enable=false），跳过领取", out)
+        elif st.get("code") not in (None, 0):
+            # HTTP 200 但 body 带非零 code（如 1001 认证失败）必须判失败：
+            # 旧实现写成 {"claimed": False}，_FAIL_KEYS=("error",) 认不出，
+            # 于是 cron 静默 exit 0、当天积分丢失且无 alert。
+            result["checkin"] = {"error": f"status code={st.get('code')} {str(st)[:160]}"}
+            _log(f"  ❌ trae-work: 签到状态查询失败 {str(st)[:120]}", out)
+        elif st.get("checked_in", False):
+            result["checkin"] = {"claimed": False, "already": True}
+            _log("  ✅ trae-work: 今日已签到", out)
+        else:
+            r = crack_traework.checkin_claim(auth)
+            ok = r.get("code") == 0 or r.get("success") or not r.get("code")
+            if ok:
+                result["checkin"] = {"claimed": True, "resp": str(r)[:200]}
+                _log(f"  ✅ trae-work: 执行签到 claim → {str(r)[:120]}", out)
+            else:
+                result["checkin"] = {"error": f"claim code={r.get('code')} {str(r)[:160]}"}
+                _log(f"  ❌ trae-work: 签到领取失败 {str(r)[:120]}", out)
+    except Exception as e:
+        result["checkin"] = {"error": str(e)[:200]}
+        _log(f"  ❌ trae-work: 签到异常 {e}", out)
     return result
 
 
+def _codebuddy_account_tokens(secrets: dict) -> list[dict]:
+    """返回所有 codebuddy 账号的 token 列表。
+
+    支持多账号：codebuddy_token（1号槽位/主账号）、codebuddy_token_2（2号槽位）等。
+    每个元素: {"slot": int, "token": str, "refresh_token": str, "nickname": str}
+    """
+    accounts = []
+    # 1号槽位（主账号，8084 透传用）
+    t1 = secrets.get("codebuddy_token", "")
+    if t1:
+        accounts.append({
+            "slot": 1,
+            "token": t1,
+            "refresh_token": secrets.get("codebuddy_refresh_token", ""),
+            "nickname": secrets.get("codebuddy_nickname", "阿软"),
+        })
+    # 2号槽位（额外签到账号）
+    t2 = secrets.get("codebuddy_token_2", "")
+    if t2:
+        accounts.append({
+            "slot": 2,
+            "token": t2,
+            "refresh_token": secrets.get("codebuddy_refresh_token_2", ""),
+            "nickname": secrets.get("codebuddy_nickname_2", "账号2"),
+        })
+    return accounts
+
+
 def daily_codebuddy(secrets: dict, out: list[str], secrets_path: Path | None = None) -> dict:
-    """CodeBuddy：成长计划可领取任务奖励（每日活跃等效）+ token 到期前刷新。"""
-    result: dict[str, object] = {"claim": None, "refresh": None}
-    token = secrets.get("codebuddy_token", "")
-    if not token:
+    """CodeBuddy：Buddy加油站每日签到（100 积分）+ 成长计划任务领取 + token 到期前刷新。
+
+    支持多账号：遍历 _codebuddy_account_tokens 返回的所有账号，每个都签到。
+    签到与 WorkBuddy 共用用户体系，同一个 codebuddy_token 直接可用，无需额外凭据。
+    """
+    accounts = _codebuddy_account_tokens(secrets)
+    if not accounts:
         _log("  ⏭️  codebuddy: 无 codebuddy_token，跳过", out)
-        return result
-    # ── token 刷新：JWT exp 剩余 < 30 天时用 refreshToken 换新（refreshToken 会轮换，需回写）──
-    try:
-        import base64
-        exp = None
+        return {"checkin": None, "claim": None, "refresh": None}
+
+    result: dict[str, object] = {"accounts": []}
+    import crack_codebuddy_q as cb
+
+    for acct in accounts:
+        slot = acct["slot"]
+        token = acct["token"]
+        nickname = acct["nickname"]
+        acct_result: dict[str, object] = {"slot": slot, "nickname": nickname}
+
+        # ── 每日签到（Buddy加油站）：先查状态再领取，天然幂等（重复领取返回 code=10001）──
         try:
-            p = token.split(".")[1]
-            p += "=" * (-len(p) % 4)
-            exp = json.loads(base64.urlsafe_b64decode(p)).get("exp")
-        except Exception:
-            pass
-        rt = secrets.get("codebuddy_refresh_token", "")
-        if exp and rt:
-            remain_days = (exp - time.time()) / 86400
-            if remain_days < 30:
-                ok = _codebuddy_refresh(secrets, out)
-                if ok:
-                    result["refresh"] = {"done": True}
-                    # 写回 secrets.json（refreshToken 轮换必须持久化）
-                    target = Path(secrets_path) if secrets_path else PROJECT_DIR / "secrets.json"
-                    try:
-                        with open(target, "w", encoding="utf-8") as f:
-                            json.dump(secrets, f, ensure_ascii=False, indent=2)
-                    except Exception as e:
-                        _log(f"  ⚠️  codebuddy: secrets 写回失败 {e}", out)
+            st = cb.codebuddy_checkin_status(token)
+            if st.get("checkedIn"):
+                acct_result["checkin"] = {"claimed": False, "already": True,
+                                          "credits": st.get("credits"), "streakDays": st.get("streakDays")}
+                _log(f"  ✅ codebuddy[{nickname}]: 今日已签到（连续 {st.get('streakDays')} 天，"
+                     f"+{st.get('credits')} 积分）", out)
             else:
-                _log(f"  ✅ codebuddy: token 剩 {remain_days:.0f} 天，无需刷新", out)
-        elif not rt:
-            _log("  ⚠️  codebuddy: 无 codebuddy_refresh_token，无法自动刷新", out)
-    except Exception as e:
-        result["refresh"] = {"error": str(e)[:200]}
-        _log(f"  ❌ codebuddy: 刷新逻辑异常 {e}", out)
-    # ── 成长计划任务领取 ──
-    try:
-        import crack_codebuddy_q as cb
-        st = cb.codebuddy_checkin(token)
-        claimable = st.get("claimableTasks") or []
-        claimed = []
-        for task in claimable:
-            r = cb.codebuddy_claim_task(token, task.get("task_code"))
-            claimed.append({"task": task.get("task_code"), "code": r.get("code"), "msg": str(r.get("msg"))[:60]})
-            _log(f"  ✅ codebuddy: 领取任务 {task.get('task_code')} → {str(r.get('msg'))[:60]}", out)
-        result["claim"] = {"claimed": len(claimed), "detail": claimed}
-        if not claimed:
-            _log("  ✅ codebuddy: 无待领取任务（成长计划）", out)
-    except Exception as e:
-        result["claim"] = {"error": str(e)[:200]}
-        _log(f"  ❌ codebuddy: 成长任务领取异常 {e}", out)
+                r = cb.codebuddy_claim_checkin(token)
+                acct_result["checkin"] = ({"claimed": True, "already": bool(r.get("already")),
+                                           "credits": r.get("credits"), "msg": r.get("msg")}
+                                          if r.get("ok") else {"error": f"签到失败 HTTP {r.get('http')} "
+                                                                   f"code={r.get('code')} {r.get('msg')}"})
+                _log(f"  {'✅' if r.get('ok') else '❌'} codebuddy[{nickname}]: 领取签到积分 → "
+                     f"+{r.get('credits')} 积分（{r.get('msg') or 'OK'}）", out)
+        except Exception as e:
+            acct_result["checkin"] = {"error": str(e)[:200]}
+            _log(f"  ❌ codebuddy[{nickname}]: 签到异常 {e}", out)
+
+        # ── token 刷新：JWT exp 剩余低于阈值时用 refreshToken 换新（refreshToken 会轮换，需回写）
+        # 槽位差异化阈值（2026-10-25 踩坑后定）：
+        #   槽1（主账号，8084 透传用）：仅剩余 < 2 天时**兜底**刷新。
+        #     槽1 的凭据链归 CodeBuddy CLI 持有，代理侧 gateways/codebuddy.py 的只读同步器
+        #     会把 CLI 现役凭据灌进 secrets.json 槽1。旧阈值 30 天 > token 寿命 28 天，
+        #     等于每天都刷新槽1，与 CLI 抢同一条轮换链（CLI 那份随即作废，最终只能人工重登）。
+        #   槽2 及其它槽位：保持 < 30 天（这些账号没有 CLI 在跑，cron 是唯一刷新者）。
+        try:
+            import base64
+            exp = None
+            try:
+                p = token.split(".")[1]
+                p += "=" * (-len(p) % 4)
+                exp = json.loads(base64.urlsafe_b64decode(p)).get("exp")
+            except Exception:
+                pass
+            rt = acct["refresh_token"]
+            refresh_threshold = 2.0 if slot == 1 else 30.0
+            if exp and rt:
+                remain_days = (exp - time.time()) / 86400
+                if remain_days < refresh_threshold:
+                    _log(f"  🔄 codebuddy[{nickname}]: token 剩 {remain_days:.1f} 天"
+                         f"（< {refresh_threshold:.0f} 天兜底阈值），执行刷新", out)
+                    ok = _codebuddy_refresh_single(secrets, acct, out)
+                    if ok:
+                        acct_result["refresh"] = {"done": True}
+                        # 写回 secrets.json（refreshToken 轮换必须持久化）
+                        target = Path(secrets_path) if secrets_path else PROJECT_DIR / "secrets.json"
+                        try:
+                            with open(target, "w", encoding="utf-8") as f:
+                                json.dump(secrets, f, ensure_ascii=False, indent=2)
+                        except Exception as e:
+                            _log(f"  ⚠️  codebuddy[{nickname}]: secrets 写回失败 {e}", out)
+                else:
+                    acct_result["refresh"] = {"skipped": True, "remainDays": round(remain_days, 1)}
+                    _log(f"  ✅ codebuddy[{nickname}]: token 剩 {remain_days:.0f} 天，无需刷新"
+                         + ("（槽1 续期归 CodeBuddy CLI，cron 只兜底）" if slot == 1 else ""), out)
+            elif not rt:
+                _log(f"  ⚠️  codebuddy[{nickname}]: 无 refresh_token，无法自动刷新", out)
+        except Exception as e:
+            acct_result["refresh"] = {"error": str(e)[:200]}
+            _log(f"  ❌ codebuddy[{nickname}]: 刷新逻辑异常 {e}", out)
+
+        # ── 成长计划任务领取 ──
+        try:
+            st = cb.codebuddy_checkin(token)
+            claimable = st.get("claimableTasks") or []
+            claimed = []
+            for task in claimable:
+                r = cb.codebuddy_claim_task(token, task.get("task_code"))
+                ok = r.get("code") in (None, 0)
+                claimed.append({"task": task.get("task_code"), "ok": ok,
+                                "code": r.get("code"), "msg": str(r.get("msg"))[:60]})
+                _log(f"  {'✅' if ok else '⚠️ '} codebuddy[{nickname}]: 领取任务 {task.get('task_code')} → "
+                     f"{str(r.get('msg'))[:60] or ('已领取 +' + str(task.get('reward_credit')))}", out)
+            acct_result["claim"] = {"claimed": sum(1 for c in claimed if c["ok"]), "detail": claimed}
+            if not claimed:
+                _log(f"  ✅ codebuddy[{nickname}]: 无待领取任务（成长计划）", out)
+        except Exception as e:
+            acct_result["claim"] = {"error": str(e)[:200]}
+            _log(f"  ❌ codebuddy[{nickname}]: 成长任务领取异常 {e}", out)
+
+        result["accounts"].append(acct_result)  # type: ignore[union-attr]
+
     return result
 
 
@@ -243,6 +366,44 @@ def _codebuddy_refresh(secrets: dict, out: list[str]) -> bool:
             return False
     except Exception as e:
         _log(f"  ❌ codebuddy: 刷新异常 {e}", out)
+        return False
+
+
+def _codebuddy_refresh_single(secrets: dict, acct: dict, out: list[str]) -> bool:
+    """刷新单个 codebuddy 账号的 token（多账号版）。
+
+    acct: {"slot": int, "token": str, "refresh_token": str, "nickname": str}
+    成功后更新 secrets 中对应槽位的 codebuddy_token / codebuddy_refresh_token。
+    """
+    import httpx
+    slot = acct["slot"]
+    token_key = "codebuddy_token" if slot == 1 else f"codebuddy_token_{slot}"
+    rt_key = "codebuddy_refresh_token" if slot == 1 else f"codebuddy_refresh_token_{slot}"
+    nickname = acct["nickname"]
+
+    url = "https://copilot.tencent.com/v2/plugin/auth/token/refresh"
+    headers = {
+        "X-Domain": "copilot.tencent.com",
+        "X-Refresh-Token": acct["refresh_token"],
+        "X-Auth-Refresh-Source": "plugin",
+        "Authorization": f"Bearer {acct['token']}",
+        "Content-Type": "application/json",
+    }
+    try:
+        with httpx.Client(trust_env=False, timeout=20.0) as client:
+            resp = client.post(url, json={}, headers=headers)
+            data = resp.json()
+            if resp.status_code == 200 and data.get("code") == 0 and data.get("data", {}).get("accessToken"):
+                nd = data["data"]
+                secrets[token_key] = nd["accessToken"]
+                if nd.get("refreshToken"):
+                    secrets[rt_key] = nd["refreshToken"]
+                _log(f"  🔄 codebuddy[{nickname}]: 刷新成功（新 accessToken {nd['accessToken'][:10]}...，refreshToken 已轮换）", out)
+                return True
+            _log(f"  ❌ codebuddy[{nickname}]: 刷新失败 HTTP {resp.status_code}: {str(data)[:150]}", out)
+            return False
+    except Exception as e:
+        _log(f"  ❌ codebuddy[{nickname}]: 刷新异常 {e}", out)
         return False
 
 
@@ -326,7 +487,8 @@ def main() -> int:
     out: list[str] = []
     _log("=== 破解网关每日任务开始 ===", out)
     secrets_path = Path(args.secrets)
-    secrets = _load_secrets(secrets_path)
+    # 注意：secrets 不在这里一次性加载——每个 handler 的每次尝试都从磁盘重读
+    # （见下面 attempt 循环），否则 handler 刷新写回的新 token 永远读不到。
     only = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else []
 
     failed: list[str] = []
@@ -338,6 +500,10 @@ def main() -> int:
         # 各 handler 均为幂等：trae-work/codebuddy 先查状态再领取，qclaw/copilot 只读校验。
         for attempt in (1, 2):
             try:
+                # 每次尝试都从磁盘重读 secrets：上一轮 handler 可能已把刷新后的
+                # token / 轮换后的 refreshToken 写回磁盘（trae-work、codebuddy）。
+                # 沿用启动时那份旧快照，第二次尝试必然拿旧 token 再失败一次。
+                secrets = _load_secrets(secrets_path)
                 result = fn(secrets, out, secrets_path)
                 if not _result_failed(result):
                     break

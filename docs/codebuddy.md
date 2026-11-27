@@ -43,8 +43,50 @@ python crack_codebuddy.py [--secrets secrets.json] [--force]
 - access token（`codebuddy_token`）是 JWT，从 payload `exp` 可解析到期时间
 - 刷新用 `codebuddy_refresh_token` 换取新 access token；**refreshToken 每次刷新会轮换新值**
 - ⚠️ **刷新后必须立即持久化新值**（回写 secrets.json），否则旧 refreshToken 失效导致登录态丢失（AGENTS.md 陷阱 #11）
-- 每日任务 `crack_daily.py` 的 `daily_codebuddy`：JWT exp 剩余 < 30 天时用 refreshToken 换新并回写（轮换的 refreshToken 一并持久化）
-- 刷新接口未实测细节（crack_codebuddy_q.py 中 `refreshExpireAt` 恒为 None，注释"避免轮换 token 影响现有登录态"）——待确认
+- 每日任务 `crack_daily.py` 的 `daily_codebuddy`：JWT exp 低于阈值时用 refreshToken 换新并回写
+  （**槽1 阈值 2 天 = 兜底**、槽2 起 30 天，原因见 §2.3）
+- 刷新接口实测细节：`POST https://copilot.tencent.com/v2/plugin/auth/token/refresh`
+  请求头 `X-Refresh-Token` + `X-Domain` + `X-Auth-Refresh-Source: plugin` + `Authorization: Bearer <accessToken>`，
+  返回 `{code:0, data:{accessToken, refreshToken, expiresIn, refreshExpiresIn, sessionState, ...}}`（2026-10-25 实测 200）
+
+### 2.3 凭据来源分裂：CLI 与 cron 抢同一条轮换链（2026-10-25 事故，必读）
+
+**现象**：8084 全线 401（上游 openresty/APISIX 直接返回 HTML 401），但 `secrets.json` 里
+`codebuddy_token` 的 JWT `exp` 还剩 32 天。**JWT `exp` 未过期 ≠ 上游仍接受该 token。**
+
+**根因**：同一账号存在两个凭据持有者。
+
+| 持有者 | 凭据落点 | 谁写 |
+|---|---|---|
+| CodeBuddy CLI（`/usr/bin/codebuddy`） | `~/.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info` | CLI 自身（登录 / 自动续期，`codebuddy -p` 一次调用即可能触发续期） |
+| 本代理 | `secrets.json` 槽1（`codebuddy_token`） | `crack_daily` 刷新回写 / dashboard 手工填 |
+
+两边各持一份 refreshToken。任一侧刷新都会轮换并作废另一侧的那份。旧阈值 30 天 **大于** token 寿命
+（28 天）→ cron **每天**刷槽1 → CLI 那份随即作废 → 反过来 CLI 一旦自己续期，`secrets.json` 那份又变陈旧。
+`crack_daily` 只按 JWT `exp` 判定"无需刷新"，因此故障**完全静默**（它的日志同时出现
+「✅ token 剩 32 天，无需刷新」和「签到三域全 401」）。
+
+**定型方案（已实现）**：
+
+1. **槽1 的凭据链归 CodeBuddy CLI**（它是交互式登录入口，也是自身凭据文件的唯一写入者）。
+2. **只读同步器** `gateways/codebuddy.py` 的 `sync_codebuddy_token()` / `codebuddy_sync_loop()`：
+   每 60s 读 CLI 凭据文件 → 比对 → **仅在值变化时**写 `secrets.json` 槽1（`codebuddy_token` /
+   `codebuddy_refresh_token` / `codebuddy_uid`）。策略与 `gateways/nous.py` 同构：
+   **只读、永不触发刷新、永不写 CLI 的凭据文件**；CLI token 已过期则不写（保留最后有效值）并告警。
+   同类告警去重（`_codebuddy_notice`），避免 60s 一轮刷爆日志。
+   由 `server.py` lifespan 注册（`codebuddy_sync_loop` task + 启动时 `_codebuddy_sync_once()`）。
+   路径可用环境变量 `CODEBUDDY_AUTH_FILE` 覆盖（Windows 部署 / 异机）。
+3. **cron 不再每天刷槽1**：`daily_codebuddy` 槽1 阈值改为 **2 天**（仅在 CLI 长期不跑、token 真要过期时兜底），
+   槽2 起保持 30 天（这些账号没有 CLI 在跑，cron 是唯一刷新者）。
+4. 测试：`test_codebuddy_sync.py`（21 项，含**只读铁律**校验：同步过程零网络请求、CLI 凭据文件字节不变；
+   以及硬护栏禁止测试写生产 `secrets.json`）。
+
+**注意**：`crack_daily` 刷槽2 时是整体 `json.dump(secrets)`，可能顺带把槽1 写回旧值；同步器会在 60s 内修回
+（自愈演练实测：故意把槽1 改成假值 → 下一轮日志 `codebuddy-sync: secrets.json 槽1 已从 CLI 凭据同步 (codebuddy_token)` → 已修回）。
+
+**排查顺序**：8084 401 → ① 直接拿 `secrets.json` 槽1 token 打上游（区分"token 被拒"还是"代理注入逻辑坏了"）；
+② 拿 CLI 凭据文件的 token 打上游（区分哪条链活着）；③ 看 `codebuddy.log` 的 `codebuddy-sync:` 行确认同步器状态；
+④ 都活着但 secrets 陈旧 → 等一轮同步或手动 `sync_codebuddy_token()`；⑤ 两边 refreshToken 都不可用 → 需在 CLI 侧重跑登录。
 
 ---
 
@@ -136,15 +178,75 @@ python crack_codebuddy.py [--secrets secrets.json] [--force]
 | 能量余额 | `GET /activity/growth/energy` | 能量余额 |
 | 接受任务 | `POST /activity/growth/tasks/accept` | body `{task_codes:[...]}` |
 | 领取奖励 | `POST /activity/growth/tasks/{code}/claim` | 领取任务奖励 |
+| **每日签到状态** | `POST /v2/billing/meter/checkin-activity-status` | `active` / `today_checked_in` / `today_credit` / `daily_credit` / `streak_days` / `total_credits` / `season` / `checkin_dates` / `week_progress` |
+| 签到状态（旧部署） | `POST /v2/billing/meter/checkin-status` | 同上结构，但恒为 `active=false`（死端点，仅兜底） |
+| **领取签到积分** | `POST /v2/billing/meter/daily-checkin` | 每日 100 积分（Buddy加油站） |
 
-> **CodeBuddy 无独立"每日签到"按钮式接口**：积分由每日自动发放 + 成长计划任务领取构成。
-> "打卡"体系 = 成长计划（streak 连续天数 + 任务奖励），状态查询如实上报。
+**⚠️ `User-Agent: WorkBuddy` 是必需头**：额度类接口（`get-user-resource` 等）缺失该头时
+返回 `403 code=10085 请求不合法`；签到/账号/成长类裸 Bearer 也能通。故 `_call()` 统一带 UA。
+
+**⚠️ 额度字段有两套口径，混用会算出自相矛盾的数字**（2026-10-14 实测）：
+- `CapacitySize / CapacityRemain / CapacityUsed` —— **终身**累计（例：500/500/0 整包未动）
+- `CycleCapacitySize / CycleCapacityRemain / CycleCapacityUsed` —— **当前周期**（例：500/243.59/256.41）
+
+旧实现 limit/remain 取终身字段、used 取周期字段，dashboard 于是显示"256 / 500（剩 500）"——
+已用量超过剩余量，不可读。现统一取 Cycle*（配 CycleStartTime/CycleEndTime，正好是 dashboard
+算"使用速度"所需的同一口径），并优先 *Precise 浮点变体，缺省才回落到终身字段。
+上游把数字当**字符串**下发（`"500"` / `"256.40999988"`），已转成真数字并抹掉精度毛刺。
 
 - 依赖：标准库 + httpx（`trust_env=False`）
 - dashboard 统一入口：`GET /api/crack/codebuddy/status`（`CRACK_STATUS_HANDLERS` 注册表 → `codebuddy_status`）
 
 ```bash
-.venv/bin/python crack_codebuddy_q.py   # 读 secrets.json 查询额度/成长/账号状态
+.venv/bin/python crack_codebuddy_q.py   # 读 secrets.json 查询额度/签到/成长/账号状态
+```
+
+---
+
+## 4.5 每日签到（Buddy加油站，100 积分/天）
+
+### 4.5.1 accessToken 与 WorkBuddy 共用（无需另存凭据）
+
+WorkBuddy / CodeBuddy 是同一套用户体系：**同一个 `codebuddy_token` 在三个域上都能直接调签到接口，响应完全一致**（uid / 积分 / 连续天数全部相同）。已实测三域：
+
+| 域 | checkin-activity-status |
+|----|--------------------------|
+| `copilot.tencent.com` | 200，`active=true` ✅ |
+| `www.workbuddy.cn` | 200，`active=true` ✅ |
+| `www.codebuddy.cn` | 200，`active=true` ✅ |
+
+因此**不需要为 WorkBuddy 单独提取或保存 accessToken**，8084 的 `codebuddy_token` 直接复用。
+
+认证只认 `Authorization: Bearer <token>`。`X-User-Id` / `User-Agent` 实测**非必需**（裸 Bearer 亦可；写错的 `X-User-Id` 也不影响，uid 从 token 里取），所以沿用 `_call()` 的默认头即可，不必额外造。
+
+签到走独立 base 列表 `CHECKIN_BASE_URLS`（仅上述国内三域），与额度用的 `BASE_URLS` 分开——签到没在国际站验证过，不去打扰 `www.codebuddy.ai`。
+
+### 4.5.2 端点选择：必须看 `active`，不能看 HTTP 状态码
+
+> **这是本接口最容易踩的坑。** `checkin-activity-status`（现行）与 `checkin-status`（旧）**都返回 HTTP 200 + `code=0`**，区别只在 body 里的 `data.active`——旧端点恒为 `active=false` 且 `streak_days`/`total_credits` 等字段全为 0。
+
+社区脚本普遍写成"仅当 HTTP 404/405 才回退旧端点"，直接照抄会在这类部署上永远读到全 0 的死端点，还误判成"今天没签到"从而重复领取。`codebuddy_checkin_status()` 因此按 `data.active` 判定，两个端点都不 active 才抛"活动可能已下线"。
+
+### 4.5.3 领取的幂等语义
+
+重复领取 **不是错误**：实测返回
+
+```
+HTTP 400  {"code":10001,"msg":"今天已签到，请明天再来"}
+```
+
+`codebuddy_claim_checkin()` 把 `code==10001` 或消息含「已签到」映射为 `ok=True, already=True`，所以 `crack_daily` 的失败重试不会因它判失败（先查 `today_checked_in` 再领取，本身也幂等）。
+
+### 4.5.4 赛季边界：`total_credits` 不是终身余额
+
+签到按**赛季**组织（`season` + `start_time`/`end_time`，实测 2026-10 为 season 10：09-30 ~ 10-15）。**赛季切换时 `streak_days` 归 1、`total_credits` 从新赛季重新累计**——这是设计如此，不是丢积分。dashboard 不要跨赛季比较该字段。
+
+### 4.5.5 调度
+
+`crack_daily.py` 的 `daily_codebuddy()` 已内置签到（先查状态 → 未签才领取），随唯一 cron 入口每天 03:00 执行，无需新增 cron：
+
+```bash
+.venv/bin/python crack_daily.py --only codebuddy --retry-delay 0   # 单跑调试
 ```
 
 ---
@@ -153,11 +255,13 @@ python crack_codebuddy.py [--secrets secrets.json] [--force]
 
 ### 5.1 机制
 
-CodeBuddy 无独立"每日签到"接口，积分由两部分构成：
-1. **每日自动发放** — 登录 CodeBuddy 客户端即触发，代理无需干预
-2. **成长计划任务奖励** — 需在 CodeBuddy 客户端完成指定操作后手动领取
+积分由两部分构成：
+1. **Buddy加油站每日签到** — 见 §4.5，`crack_daily` 每天 03:00 自动领取（100 积分/天）
+2. **成长计划任务奖励** — 需在客户端完成指定操作后领取
 
 代理通过 `crack_daily.py` 每天 03:00 自动调用 `GET /v2/activity/growth/tasks` 查可领取任务，再调 `POST /activity/growth/tasks/{code}/claim` 领取。
+
+> 领取**未完成**的任务服务端会返回 HTTP 400 `task not completed`——这是正常拒绝而非故障（历史代码这里恒打 ✅，会让整条签到链路出问题时无法从日志发现，现已改为按 `code` 如实标 ⚠️）。
 
 ### 5.2 已完成任务 vs 可领取任务
 
@@ -335,6 +439,10 @@ EOF
 3. **仅 Windows 破解**：`crack_codebuddy.py` 仅 Windows 支持；其他 OS 需手动在 dashboard 填写 `codebuddy_token`。
 4. **上游 SSE 帧不合规，勿假设其符合 OpenAI 协议**：思考帧夹带空 `content`、正文帧夹带空 `reasoning_content`、`finish_reason` 用空串而非 `null`（详见 §3.5）。已由 `normalizeSse` 规范化层修正；**任何新增的 SSE 解析逻辑都不要假设上游字段规范**。改写 SSE 必须先用 `_SseLineBuffer` 重组跨 chunk 的半截帧，且诊断统计要基于改写**前**的原始行——否则规范化自身的 bug 会掩盖上游真实异常。
 5. **reasoning 参数必须 opt-in**（历史 #2071 教训）：codebuddy 上游对推理参数（如 `reasoning_effort` / `reasoning_summary`）有特殊校验，可能引发内容安全类错误。当前 codebuddy 走纯 passthrough，代理不注入 reasoning 字段；**若未来在 `_handler_prepare_body` 增加 codebuddy 特判，必须遵循 opt-in 规则**——仅客户端显式传 `reasoning_effort` 时才附加 reasoning 相关字段，否则移除所有 reasoning 字段。新增处理 codebuddy 请求的代码必须遵循此规则。
+6. **签到端点回退不能看 HTTP 状态码**：`checkin-activity-status` 与旧版 `checkin-status` 都返回 200 + `code=0`，只能靠 `data.active` 区分（详见 §4.5.2）。照抄社区"仅 404/405 才回退"的写法会读到全 0 的死端点并误判成未签到。
+7. **`total_credits` 是赛季内累计，不是终身余额**：赛季切换即归零重算，勿跨赛季比较或当作余额展示（详见 §4.5.4）。
+8. **重复领取签到返回 HTTP 400 `code=10001`**：这是幂等成功语义，`crack_daily` 的失败重试不能把它当错误（详见 §4.5.3）。
+9. **JWT `exp` 未过期 ≠ 上游仍接受该 token**（2026-10-25 事故）：同一 CodeBuddy 账号的凭据可同时存在于 **CodeBuddy CLI 的凭据文件**与**本代理 secrets.json 槽1**，任一侧刷新都会轮换并作废另一侧的 refreshToken，于是"看起来还有 32 天"的 token 实际已被上游拒绝、8084 全线 401。判定 token 是否可用必须**实测打上游**，不能只看 JWT `exp`；`crack_daily` 曾因只看 `exp` 而对全线 401 的账号输出"✅ 无需刷新"。已定型为「槽1 凭据链归 CLI + 代理侧只读同步器 + cron 仅 <2 天兜底」，详见 §2.3。**新增任何 codebuddy 凭据写入路径前，先确认它不会与 CLI 抢同一条轮换链。**
 
 ---
 
@@ -343,10 +451,12 @@ EOF
 | 文件 | 说明 |
 |------|------|
 | `crack_codebuddy.py` | Windows 客户端目录探测提取 token（当前骨架实现） |
-| `crack_codebuddy_q.py` | 额度 / 成长任务 / 账号 / 用量通知查询（`codebuddy_status`） |
+| `crack_codebuddy_q.py` | 额度 / **每日签到（`codebuddy_checkin_status` / `codebuddy_claim_checkin`）** / 成长任务 / 账号 / 用量通知查询（`codebuddy_status`） |
 | `crack_common.py` | `CREDENTIAL_SCHEMAS["codebuddy"]`（凭据 schema）+ 注册表 |
-| `crack_daily.py` | `daily_codebuddy`：成长任务领取 + token 剩 <30 天刷新（refreshToken 轮换回写） |
-| `server.py` | 11101 检测 + `_aggregate_codebuddy_stream` 非流式聚合；codebuddy 走纯 passthrough，**不**清理/注入 reasoning 字段（若未来加 codebuddy 特判须遵循 §6 的 opt-in 规则） |
+| `crack_daily.py` | `daily_codebuddy`：**Buddy加油站每日签到** + 成长任务领取 + token 刷新（**槽1 阈值 2 天=兜底**，槽2 起 30 天；refreshToken 轮换回写。原因见 §2.3） |
+| `gateways/codebuddy.py` | 除 body 清理 / `normalizeSse` / 11101 聚合外，另含 **CLI 凭据只读同步器**：`sync_codebuddy_token()` / `codebuddy_sync_loop()` / `_codebuddy_auth_file()` / `_jwt_claims()`（60s，只读，不触发刷新，`CODEBUDDY_AUTH_FILE` 可覆盖路径） |
+| `server.py` | 11101 检测 + `_aggregate_codebuddy_stream` 非流式聚合；codebuddy 走纯 passthrough，**不**清理/注入 reasoning 字段（若未来加 codebuddy 特判须遵循 §6 的 opt-in 规则）；lifespan 注册 `codebuddy_sync_loop` task + 启动时 `_codebuddy_sync_once()` |
+| `test_codebuddy_sync.py` | 同步器测试（21 项）：陈旧凭据被替换 / 幂等不重复写盘 / 跟进 CLI 轮换 / 过期保留最后有效值 / 文件缺失降级 / 账号切换告警 / **只读铁律**（零网络请求 + CLI 凭据文件字节不变）+ 硬护栏禁止写生产 secrets.json |
 | `anthropic_convert.py` | 8081 翻译层：system prompt 移**顶层 `system` 字段**（规避 messages[0] role:"system" 触发的 content_filter，§6.3） |
 | `config_store.py` | `VALID_HANDLERS` 含 `passthrough` |
 | `targets.json` | codebuddy target 定义（8084、`copilot.tencent.com`、`routePrefix=/v2`、secretRef） |
