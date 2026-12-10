@@ -33,6 +33,25 @@ _RESPONSES_FINISH_REASON_MAP = {
 }
 
 
+def _copilot_context_error(body_text: str) -> Optional[bytes]:
+    """Normalize the specific GHE context-window rejection without changing other errors."""
+    try:
+        body = json.loads(body_text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("error"), dict):
+        return None
+    error = body["error"]
+    if (
+        error.get("code") != "invalid_request_body"
+        or error.get("message") != "Your input exceeds the context window of this model. Please adjust your input and try again."
+    ):
+        return None
+    error["type"] = "invalid_request_error"
+    error["code"] = "context_length_exceeded"
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
 def _copilot_chat_to_responses_body(body: dict) -> dict:
     """OpenAI chat.completions 请求体 → OpenAI Responses API 请求体。
 

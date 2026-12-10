@@ -103,6 +103,7 @@ dashboard 统一入口：`GET /api/crack/copilot-enterprise/status` / `GET /api/
 
 ## 5. 模型清理（prune-models）
 
+- 8082 上游明确返回 `Your input exceeds the context window of this model` 时，代理保留 HTTP 400 和原始提示，并将错误码标准化为 `context_length_exceeded`。`user_request_timeout`（HTTP 408）表示上游读取请求体超时，不等同于上下文超限，原样透传。
 - `POST /api/targets/{label}/prune-models`：对照上游最新模型列表删过期模型（配置 + 内存同步更新）
 - **保护 modelMapping 目标**：映射目标上游不存在时修正为同族可用模型，避免映射断裂
 - 仅 copilot 系（handler=copilot，上游有 `/models` 接口）支持；codebuddy/trae-work 不显示清理按钮

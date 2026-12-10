@@ -4,7 +4,7 @@ test_gateway_error_handling.py — Wave 1 统一转发引擎错误码归一化�
 
 覆盖 Todo 1-3 的全部行为验证场景：
 1. ConnectError → 502
-2. ConnectTimeout → 502 (或 ConnectError 也映射 502，以"收到 502"为准)
+2. ConnectTimeout → 502
 3. ReadTimeout → 504
 4. RemoteProtocolError 不抛 NameError
 5. body 嵌错误码改写 (200 → 504)
@@ -12,15 +12,14 @@ test_gateway_error_handling.py — Wave 1 统一转发引擎错误码归一化�
 7. 防误报-上游非 200 (500 不被 body 覆盖)
 8. 流中途断连 (headers 已提交) → 单次状态行 + warning
 9. 正常流不受影响
-10. /api/* 流式代理路径中途断连 (grep 佐证 headers_sent 已设置)
+10. /api/* 流式代理路径中途断连，只返回一个状态行
 """
 import asyncio
 import json
 import sys
 import socket
-import subprocess
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -241,8 +240,8 @@ async def mock_upstream_normal_stream(reader, writer):
 async def mock_upstream_api_sse_then_close(reader, writer):
     """/api/* 路径的 SSE 响应后断连"""
     await reader.read(1024)
-    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
-    writer.write(b"data: test\n\n")
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+    writer.write(b"c\r\ndata: test\n\n\r\n")
     await writer.drain()
     writer.close()
 
@@ -253,16 +252,12 @@ async def test_1_connect_error_502():
     """ConnectError → 502：mock 上游端口无监听"""
     global passed, failed
     try:
-        port = find_free_port()
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.bind(("127.0.0.1", port))
-        srv.listen(1)
-        srv.close()
-
-        target = make_target(port, label="test-connect-error")
-        req = make_request(stream=False)
-
-        resp, captured = await run_target(target, req, timeout=5.0)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            target = make_target(sock.getsockname()[1], label="test-connect-error")
+            req = make_request(stream=False)
+            with patch.object(server, "_UPSTREAM_RETRY_BACKOFF_BASE", 0):
+                resp, captured = await run_target(target, req, timeout=5.0)
 
         assert b"HTTP/1.1 502" in resp, f"Expected 502, got: {resp[:200]}"
         print(f"PASS test_1_connect_error_502")
@@ -276,20 +271,17 @@ async def test_1_connect_error_502():
 
 
 async def test_2_connect_timeout_502():
-    """ConnectTimeout → 502：monkeypatch 短 connect timeout，连黑洞地址"""
+    """ConnectTimeout → 502：模拟连接超时并验证重试。"""
     global passed, failed
-    original_timeout = server._TARGET_HTTPX_TIMEOUT
     try:
-        server._TARGET_HTTPX_TIMEOUT = httpx.Timeout(connect=0.5, read=300.0, write=300.0, pool=300.0)
-
-        target = make_target(80, label="test-connect-timeout")
-        target["targetHost"] = "192.0.2.1"
-        target["targetPort"] = 80
+        target = make_target(find_free_port(), label="test-connect-timeout", allowInternal=True)
         req = make_request(stream=False)
-
-        resp, captured = await run_target(target, req, timeout=10.0)
+        send = AsyncMock(side_effect=httpx.ConnectTimeout("simulated connect timeout"))
+        with patch.object(httpx.AsyncClient, "send", send), patch.object(server, "_UPSTREAM_RETRY_BACKOFF_BASE", 0):
+            resp, captured = await run_target(target, req, timeout=5.0)
 
         assert b"HTTP/1.1 502" in resp, f"Expected 502, got: {resp[:200]}"
+        assert send.await_count == server._UPSTREAM_MAX_RETRIES + 1, send.await_count
         print(f"PASS test_2_connect_timeout_502")
         passed += 1
     except AssertionError as e:
@@ -298,10 +290,6 @@ async def test_2_connect_timeout_502():
     except Exception as e:
         print(f"ERROR test_2_connect_timeout_502: {e}")
         failed += 1
-    finally:
-        server._TARGET_HTTPX_TIMEOUT = original_timeout
-
-
 async def test_3_read_timeout_504():
     """ReadTimeout → 504：mock 上游发送头但不发 body"""
     global passed, failed
@@ -521,23 +509,81 @@ async def test_9_normal_stream_unaffected():
 
 
 async def test_10_api_stream_proxy_path():
-    """/api/* 流式代理路径中途断连：grep 佐证 headers_sent 已设置"""
+    """/api/* 流式代理路径中途断连：客户端只收到一个状态行。"""
     global passed, failed
     try:
-        result = subprocess.run(
-            ["grep", "-n", r'\["headers_sent"\] = True', "server.py"],
-            capture_output=True, text=True, cwd=Path(__file__).parent
-        )
-        lines = result.stdout.strip().split('\n')
-        assert len(lines) >= 3, f"Expected at least 3 headers_sent assignments, found {len(lines)}: {lines}"
-
-        print(f"PASS test_10_api_stream_proxy_path (grep verified {len(lines)} headers_sent assignments)")
+        upstream, port = await start_mock_upstream(mock_upstream_api_sse_then_close)
+        try:
+            target = make_target(port, label="test-api-stream")
+            request = b"GET /api/test HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            with patch.object(server, "_DASHBOARD_PORT", port):
+                resp, captured = await run_target(target, request, timeout=5.0)
+            assert not captured, captured
+            assert resp.startswith(b"HTTP/1.1 200"), resp[:200]
+            assert resp.count(b"HTTP/1.1") == 1, resp[:500]
+            assert b"data: test\n\n" in resp, resp
+        finally:
+            upstream.close()
+            await upstream.wait_closed()
+        print("PASS test_10_api_stream_proxy_path")
         passed += 1
     except AssertionError as e:
         print(f"FAIL test_10_api_stream_proxy_path: {e}")
         failed += 1
     except Exception as e:
         print(f"ERROR test_10_api_stream_proxy_path: {e}")
+        failed += 1
+
+
+async def test_copilot_context_error():
+    global passed, failed
+    message = "Your input exceeds the context window of this model. Please adjust your input and try again."
+    context_body = {"error": {"message": message, "code": "invalid_request_body"}}
+    timeout_body = {"error": {"message": "Timed out reading request body. Try again, or use a smaller request size.", "code": "user_request_timeout"}}
+    other_body = {"error": {"message": "Invalid request body.", "code": "invalid_request_body"}}
+    cases = [
+        ("copilot-enterprise", 400, context_body, "/v1/chat/completions", True, True),
+        ("copilot-enterprise", 400, context_body, "/v1/responses", False, True),
+        ("copilot-enterprise", 408, timeout_body, "/v1/responses", False, False),
+        ("copilot-enterprise", 400, other_body, "/v1/responses", False, False),
+        ("other-copilot", 400, context_body, "/v1/responses", False, False),
+    ]
+    try:
+        for label, status, body, path, stream, should_normalize in cases:
+            async def mock_error(reader, writer):
+                await reader.read(1024)
+                payload = json.dumps(body).encode()
+                writer.write(
+                    f"HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\nX-Request-Id: test-request\r\n\r\n".encode()
+                    + payload
+                )
+                await writer.drain()
+
+            upstream, port = await start_mock_upstream(mock_error)
+            try:
+                target = make_target(port, label=label, handler="copilot", allowInternal=True,
+                                     responsesModels=["test-model"])
+                request = make_request(stream=stream).replace(b"/v1/chat/completions", path.encode())
+                resp, captured = await run_target(target, request)
+                assert not captured, captured
+                headers, payload = resp.split(b"\r\n\r\n", 1)
+                assert headers.startswith(f"HTTP/1.1 {status} ".encode()), headers
+                assert b"x-request-id: test-request" in headers.lower(), headers
+                result = json.loads(payload)
+                if should_normalize:
+                    assert result["error"] == {
+                        "message": message, "code": "context_length_exceeded", "type": "invalid_request_error"
+                    }, result
+                else:
+                    assert result == body, result
+            finally:
+                upstream.close()
+                await upstream.wait_closed()
+        print("PASS test_copilot_context_error")
+        passed += 1
+    except Exception as e:
+        print(f"FAIL test_copilot_context_error: {e}")
         failed += 1
 
 
@@ -599,6 +645,7 @@ async def run_all_tests():
         test_8_stream_abort_after_headers_sent,
         test_9_normal_stream_unaffected,
         test_10_api_stream_proxy_path,
+        test_copilot_context_error,
         test_mutation_body_error_detection,
     ]
 

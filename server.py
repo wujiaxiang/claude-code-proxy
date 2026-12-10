@@ -26,6 +26,7 @@ if __name__ == "__main__" and "server" not in sys.modules:
 # Copilot 网关符号（从 gateways/copilot.py 拆分导入；内部对 server 模块为延迟导入，无循环依赖）
 from gateways.copilot import (
     _RESPONSES_FINISH_REASON_MAP,
+    _copilot_context_error,
     _copilot_chat_to_responses_body,
     _copilot_responses_to_chat_body,
     _ClientDisconnected,
@@ -1728,6 +1729,23 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
 
             if status >= 400:
                 logger.warning(f"[{label}] HTTP {status}: {body_text[:300]}")
+
+            if label == "copilot-enterprise" and target.get("handler") == "copilot" and status == 400:
+                context_error = _copilot_context_error(body_text)
+                if context_error is not None:
+                    logger.info(f"[{label}] normalized context window exceeded error")
+                    if _req_model:
+                        _bump_model_stats(label, _req_model, "err")
+                    _bump_model_error(label, _req_model, _classify_http_error(status))
+                    normalized_resp = httpx.Response(
+                        status,
+                        headers={k: v for k, v in resp.headers.items()
+                                 if k.lower() not in _PROXY_STRIP_RESP_HEADERS},
+                        content=context_error,
+                        request=resp.request,
+                    )
+                    await _write_response(writer, normalized_resp, stats=stats, write_state=write_state)
+                    return
 
             # ── Copilot / Open-Go /responses 非流式响应转换回 chat.completions 格式 ──
             # 成功(2xx)时上游返回 Responses API 结构（output[]），需转回 chat 结构；
