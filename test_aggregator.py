@@ -788,6 +788,739 @@ async def test_200_response_with_quota_keyword_in_body_is_never_tripped():
     assert probe_eng.classify_failure(299, "quota exceeded", lambda t: True) == "success"
 
 
+async def test_dedup_by_port_and_model_same_port():
+    """同端口不同模型应按 (port, model) 去重；全部失败后停止循环不再重复打已失败成员。"""
+    target = make_target()
+    target["virtualModels"]["agg:sameport"] = {
+        "defaultPool": [
+            {"port": 8082, "model": "gpt-6.1-sol", "weight": 1000000},
+            {"port": 8082, "model": "grok-4.7", "weight": 1},
+        ],
+        "fallbackPool": [],
+        "defaultRetries": 5,
+        "fallbackRetries": 1,
+    }
+    eng = AggregatorEngine(target, rng=random.Random(1))
+    calls = []
+
+    async def send_fn(member, info):
+        calls.append(member.key)
+        if member.model == "gpt-6.1-sol":
+            return fake_response(401, '{"error":"bad token for sol"}')
+        return fake_response(200, '{"ok":true}')
+
+    member, result = await eng.route_request("agg:sameport", session_id=None, send_fn=send_fn)
+    assert calls[0] == (8082, "gpt-6.1-sol"), f"应先命中高权重模型，实际 {calls}"
+    assert calls == [(8082, "gpt-6.1-sol"), (8082, "grok-4.7")], (
+        f"同端口另一模型 grok-4.7 应被尝试，实际 {calls}"
+    )
+    assert member.key == (8082, "grok-4.7")
+    assert getattr(result, "status_code", None) == 200
+
+    # 当同端口所有模型都返回非 retry_same 错误（401）时，即使 defaultRetries=5 也只各试 1 次即止
+    calls2 = []
+
+    async def send_all_401(member, info):
+        calls2.append(member.key)
+        return fake_response(401, '{"error":"unauthorized"}')
+
+    try:
+        await eng.route_request("agg:sameport", session_id=None, send_fn=send_all_401)
+        raise AssertionError("全部 401 应抛 AllPoolsExhausted")
+    except AllPoolsExhausted:
+        pass
+    assert len(calls2) == 2 and set(calls2) == {(8082, "gpt-6.1-sol"), (8082, "grok-4.7")}, (
+        f"全部成员耗尽后应停止循环，不应重复打已失败成员，实际 {calls2}"
+    )
+
+
+async def test_retry_same_bonus_does_not_starve_other_member_with_backoff():
+    """defaultRetries=2 时 [A, B] 遇 A 两次 500：仍保留 1 次同端点重试，且不饿死 B，并触发 backoff。"""
+    target = two_member_target()
+    target["poolDefaults"]["retryBackoffMs"] = 50
+    target["virtualModels"]["agg:pair"]["defaultRetries"] = 2
+
+    sleeps = []
+
+    async def fake_sleep(sec):
+        sleeps.append(sec)
+
+    eng = AggregatorEngine(target, rng=random.Random(1), sleep_fn=fake_sleep)
+    tripped = spy_trip(eng)
+    calls = []
+
+    async def send_fn(member, info):
+        calls.append(member.port)
+        first = calls[0]
+        if member.port == first:
+            return fake_response(500, '{"error":"upstream 500"}')
+        return fake_response(200, '{"ok":true}')
+
+    member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+    first_port = calls[0]
+    other_port = 8084 if first_port == 8082 else 8082
+    assert calls == [first_port, first_port, other_port], (
+        f"应尝试 [A, A, B]，实际 {calls}"
+    )
+    assert member.port == other_port
+    assert getattr(result, "status_code", None) == 200
+    assert tripped == [], f"500 不应熔断，实际 {tripped}"
+    assert sleeps == [0.05], f"同端点重试应触发 50ms backoff，实际 {sleeps}"
+
+    # 验证 backoff 上限 5000ms
+    target_cap = two_member_target()
+    target_cap["poolDefaults"]["retryBackoffMs"] = 99999
+    target_cap["virtualModels"]["agg:pair"]["defaultRetries"] = 2
+    sleeps_cap = []
+
+    async def fake_sleep_cap(sec):
+        sleeps_cap.append(sec)
+
+    eng_cap = AggregatorEngine(target_cap, rng=random.Random(1), sleep_fn=fake_sleep_cap)
+    calls_cap = []
+
+    async def send_cap(member, info):
+        calls_cap.append(member.port)
+        if member.port == calls_cap[0]:
+            return fake_response(500, '{"error":"err"}')
+        return fake_response(200, '{"ok":true}')
+
+    await eng_cap.route_request("agg:pair", session_id=None, send_fn=send_cap)
+    assert sleeps_cap == [5.0], f"retryBackoffMs 应上限 5000ms (5.0s)，实际 {sleeps_cap}"
+
+
+async def test_400_over_capacity_default_and_fallback():
+    """400 over capacity 在默认池与降级池均被识别为 400_over_capacity，立即换端点且不熔断。"""
+    target = make_target()
+    target["virtualModels"]["agg:cap"] = {
+        "defaultPool": [
+            {"port": 8082, "model": "d1", "weight": 1000000},
+            {"port": 8084, "model": "d2", "weight": 1},
+        ],
+        "fallbackPool": [
+            {"port": 8093, "model": "f1", "weight": 1000000},
+            {"port": 8094, "model": "f2", "weight": 1},
+        ],
+        "defaultRetries": 2,
+        "fallbackRetries": 2,
+    }
+    sleeps = []
+
+    async def fake_sleep(sec):
+        sleeps.append(sec)
+
+    eng = AggregatorEngine(target, rng=random.Random(1), sleep_fn=fake_sleep)
+    tripped = spy_trip(eng)
+    calls = []
+
+    async def send_fn(member, info):
+        calls.append((info["pool"], member.port, member.model))
+        if info["pool"] == "default":
+            return fake_response(400, '{"error":{"message":"Model is over capacity, please retry"}}')
+        if member.port == 8093:
+            return fake_response(400, '{"error":"Service over capacity"}')
+        return fake_response(200, '{"ok":true}')
+
+    member, result = await eng.route_request("agg:cap", session_id=None, send_fn=send_fn)
+    assert member.port == 8094 and getattr(result, "status_code", None) == 200
+    assert calls == [
+        ("default", 8082, "d1"),
+        ("default", 8084, "d2"),
+        ("fallback", 8093, "f1"),
+        ("fallback", 8094, "f2"),
+    ], f"默认池与降级池均应立刻换端点不重打同端点，实际 {calls}"
+    assert sleeps == [], f"400 over capacity 不应同端点 sleep 重试，实际 {sleeps}"
+    assert tripped == [], f"400 over capacity 不应熔断，实际 {tripped}"
+
+    vm_stats = eng.get_stats()["virtual_models"]["agg:cap"]
+    assert vm_stats["8082:d1"]["error_types"].get("429_rate_limit") == 1, vm_stats["8082:d1"]
+    assert vm_stats["8084:d2"]["error_types"].get("429_rate_limit") == 1, vm_stats["8084:d2"]
+    assert vm_stats["8093:f1"]["error_types"].get("429_rate_limit") == 1, vm_stats["8093:f1"]
+
+
+async def test_unmapped_status_aread_only_response_trips_port():
+    """未映射状态码（如 520）且响应对象仅支持 async aread() 时，应读错误体并触发配额熔断。"""
+    eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
+    tripped = spy_trip(eng)
+    calls = []
+
+    class AsyncOnlyErrorResponse:
+        status_code = 520
+        headers = {"content-type": "application/json"}
+
+        def __init__(self, payload: bytes):
+            self._payload = payload
+            self.aread_calls = 0
+            self.closed = False
+
+        @property
+        def text(self):
+            raise RuntimeError("ResponseNotRead: must call aread() first")
+
+        async def aread(self):
+            self.aread_calls += 1
+            return self._payload
+
+        async def aclose(self):
+            self.closed = True
+
+    err_resp = AsyncOnlyErrorResponse(b'{"error":"insufficient credit balance"}')
+    sse_200 = AsyncOnlyErrorResponse(b'data: ok\n\n')
+    sse_200.status_code = 200
+    sse_200.headers = {"content-type": "text/event-stream"}
+
+    async def send_fn(member, info):
+        calls.append(member.port)
+        if len(calls) == 1:
+            return err_resp
+        return fake_response(200, '{"ok":true}')
+
+    member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+    assert getattr(result, "status_code", None) == 200
+    assert err_resp.aread_calls == 1, f"非 2xx 非 SSE 应调用 aread()，实际 {err_resp.aread_calls}"
+    assert err_resp.closed is True
+    assert tripped == [(calls[0], "quota_text")], f"应识别配额词并熔断，实际 {tripped}"
+
+    # 2xx SSE 绝不调用 aread()
+    body = await eng._read_error_body_text(sse_200)
+    assert body == "" and sse_200.aread_calls == 0
+
+
+async def test_transport_exception_error_type_and_408_persistent_label():
+    """传输异常记录异常类名（如 TimeoutError）；408 持续失败记录 408_persistent。"""
+    target = two_member_target()
+    target["virtualModels"]["agg:pair"]["defaultRetries"] = 2
+
+    async def noop_sleep(_):
+        return None
+
+    eng = AggregatorEngine(target, rng=random.Random(1), sleep_fn=noop_sleep)
+    calls = []
+
+    async def send_fn(member, info):
+        calls.append(member.port)
+        if len(calls) == 1:
+            raise TimeoutError("connect timed out")
+        return fake_response(408, '{"error":"request timeout"}')
+
+    try:
+        await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+        raise AssertionError("应抛 AllPoolsExhausted")
+    except AllPoolsExhausted:
+        pass
+
+    p1 = calls[0]
+    p2 = calls[1]
+    assert calls == [p1, p2, p2], f"预期 [p1(exc), p2(408), p2(408)]，实际 {calls}"
+    vm_stats = eng.get_stats()["virtual_models"]["agg:pair"]
+    k1 = next(k for k in vm_stats if k.startswith(f"{p1}:"))
+    k2 = next(k for k in vm_stats if k.startswith(f"{p2}:"))
+    assert vm_stats[k1]["error_types"].get("TimeoutError") == 1, vm_stats[k1]
+    assert vm_stats[k2]["error_types"].get("408_transient") == 1, vm_stats[k2]
+    assert vm_stats[k2]["error_types"].get("408_persistent") == 1, vm_stats[k2]
+    assert "5xx_persistent" not in vm_stats[k2]["error_types"], vm_stats[k2]
+
+
+async def test_404_heterogeneous_pool_failover_vs_single_member_passthrough():
+    """多成员池 404 应先换未尝试成员；单成员池或全部 404 时透传 404 给客户端。"""
+    target = two_member_target()
+    target["virtualModels"]["agg:pair"]["defaultRetries"] = 2
+    eng = AggregatorEngine(target, rng=random.Random(1))
+    calls = []
+    r404 = fake_response(404, '{"error":"model not found"}')
+
+    async def send_failover(member, info):
+        calls.append(member.port)
+        if len(calls) == 1:
+            return r404
+        return fake_response(200, '{"ok":true}')
+
+    member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_failover)
+    assert len(calls) == 2 and calls[0] != calls[1], f"404 应换到池内另一成员，实际 {calls}"
+    assert getattr(result, "status_code", None) == 200
+
+    # 两成员都 404 → 返回最后一个 404 给客户端
+    eng2 = AggregatorEngine(target, rng=random.Random(1))
+    calls2 = []
+    r404_b = fake_response(404, '{"error":"still not found"}')
+
+    async def send_all_404(member, info):
+        calls2.append(member.port)
+        return fake_response(404, '{"error":"not found"}') if len(calls2) == 1 else r404_b
+
+    _, res2 = await eng2.route_request("agg:pair", session_id=None, send_fn=send_all_404)
+    assert len(calls2) == 2 and res2 is r404_b
+
+    # 单成员池 404 → 直接透传
+    eng3 = AggregatorEngine(make_target(), rng=random.Random(1))
+    calls3 = []
+    single_404 = fake_response(404, '{"error":"single 404"}')
+
+    async def send_single_404(member, info):
+        calls3.append(member.port)
+        return single_404
+
+    _, res3 = await eng3.route_request("agg:haiku", session_id=None, send_fn=send_single_404)
+    assert len(calls3) == 1 and res3 is single_404
+
+
+def test_sessions_bounded_lru_and_expired_purge():
+    """_sessions 受 poolDefaults.maxSessions 限制：LRU 淘汰最久未命中条目，且优先清理过期条目。"""
+    clock = FakeClock(1000.0)
+    target = make_target()
+    target["poolDefaults"]["maxSessions"] = 3
+    target["poolDefaults"]["sessionAffinityTtlSeconds"] = 100
+    eng = AggregatorEngine(target, clock=clock, rng=random.Random(1))
+
+    eng.pick_member("agg:sonnet", "s1")
+    eng.pick_member("agg:sonnet", "s2")
+    eng.pick_member("agg:sonnet", "s3")
+    assert len(eng._sessions) == 3
+
+    # 命中 s1 → s1 移至队尾，s2 成为最久未用
+    eng.pick_member("agg:sonnet", "s1")
+    eng.pick_member("agg:sonnet", "s4")
+    assert len(eng._sessions) == 3
+    assert ("agg:sonnet", "s2") not in eng._sessions, "最久未用的 s2 应被 LRU 淘汰"
+    assert ("agg:sonnet", "s1") in eng._sessions
+    assert ("agg:sonnet", "s3") in eng._sessions
+    assert ("agg:sonnet", "s4") in eng._sessions
+
+    # 过期优先清理：推进时间让 s1/s3/s4 过期前再续期 s3/s4
+    clock.advance(60)
+    eng._set_sticky("agg:sonnet", "s3", eng.pick_member("agg:sonnet", "s3"))
+    eng._set_sticky("agg:sonnet", "s4", eng.pick_member("agg:sonnet", "s4"))
+    clock.advance(50)  # s1 在 t=1100 过期，当前 t=1110；s3/s4 在 t=1160 过期
+    eng.pick_member("agg:sonnet", "s5")
+    assert len(eng._sessions) == 3
+    assert ("agg:sonnet", "s1") not in eng._sessions, "过期条目应被优先清理"
+    assert ("agg:sonnet", "s3") in eng._sessions
+    assert ("agg:sonnet", "s4") in eng._sessions
+    assert ("agg:sonnet", "s5") in eng._sessions
+
+
+def test_reload_refreshes_sticky_removes_stale_and_prunes_stats():
+    """reload() 更新粘性成员的 variant/weight，移除已删成员的粘性，并裁剪已删除成员/VM 的 _stats。"""
+    target = make_target()
+    eng = AggregatorEngine(target, rng=random.Random(1))
+    m_haiku = eng.pick_member("agg:haiku", "sess-h")
+    assert m_haiku.variant is None and m_haiku.weight == 1
+    m_sonnet = eng.pick_member("agg:sonnet", "sess-s")
+    eng.note_request(m_haiku, "ok", 10.0, vm_id="agg:haiku")
+    eng.note_request(m_sonnet, "ok", 12.0, vm_id="agg:sonnet")
+
+    # 1. 更新 haiku 的 variant/weight；从 sonnet 移除被粘性的成员
+    target2 = make_target()
+    target2["virtualModels"]["agg:haiku"]["defaultPool"][0]["variant"] = "high"
+    target2["virtualModels"]["agg:haiku"]["defaultPool"][0]["weight"] = 9
+    target2["virtualModels"]["agg:sonnet"]["defaultPool"] = [
+        m for m in target2["virtualModels"]["agg:sonnet"]["defaultPool"]
+        if (m["port"], m["model"]) != m_sonnet.key
+    ]
+    if not target2["virtualModels"]["agg:sonnet"]["defaultPool"]:
+        target2["virtualModels"]["agg:sonnet"]["defaultPool"] = [{"port": 8091, "model": "backup-m"}]
+    eng.reload(target2)
+
+    refreshed = eng.pick_member("agg:haiku", "sess-h")
+    assert refreshed.variant == "high" and refreshed.weight == 9, (
+        f"reload 后粘性成员应同步最新 variant/weight，实际 {refreshed}"
+    )
+    assert ("agg:sonnet", "sess-s") not in eng._sessions, "已从 defaultPool 移除的成员粘性应被删除"
+    assert ("agg:sonnet", m_sonnet.port, m_sonnet.model) not in eng._stats, (
+        "已移除成员的 _stats 应被裁剪"
+    )
+    assert ("agg:haiku", m_haiku.port, m_haiku.model) in eng._stats
+
+
+async def test_per_vm_stats_isolation():
+    """两虚拟模型共享同一 (port, model) 时，_stats 与 get_stats() 必须按 vm_id 完全隔离。"""
+    target = make_target()
+    target["virtualModels"] = {
+        "agg:vm1": {"defaultPool": [{"port": 8082, "model": "shared-model"}], "fallbackPool": []},
+        "agg:vm2": {"defaultPool": [{"port": 8082, "model": "shared-model"}], "fallbackPool": []},
+    }
+    eng = AggregatorEngine(target, rng=random.Random(1))
+
+    async def ok_send(m, info):
+        return fake_response(200, '{"ok":true}')
+
+    async def err_send(m, info):
+        return fake_response(401, '{"error":"auth"}')
+
+    await eng.route_request("agg:vm1", None, ok_send)
+    await eng.route_request("agg:vm1", None, ok_send)
+    try:
+        await eng.route_request("agg:vm2", None, err_send)
+    except AllPoolsExhausted:
+        pass
+
+    stats = eng.get_stats()["virtual_models"]
+    assert stats["agg:vm1"]["8082:shared-model"]["ok"] == 2
+    assert stats["agg:vm1"]["8082:shared-model"]["err"] == 0
+    assert stats["agg:vm2"]["8082:shared-model"]["ok"] == 0
+    assert stats["agg:vm2"]["8082:shared-model"]["err"] == 1
+
+
+def test_get_probe_info():
+    """get_probe_info(port) 返回该端口首个配置模型（defaultPool 优先于 fallbackPool）与熔断 reason。"""
+    eng = AggregatorEngine(make_target(), rng=random.Random(1))
+    eng.trip(8082, "402_billing")
+    model_8082, reason_8082 = eng.get_probe_info(8082)
+    assert model_8082 == "claude-sonnet-5", f"应返回 defaultPool 首个模型，实际 {model_8082}"
+    assert reason_8082 == "402_billing"
+
+    model_8094, reason_8094 = eng.get_probe_info(8094)
+    assert model_8094 == "some-model", f"fallbackPool 端口应返回其模型，实际 {model_8094}"
+    assert reason_8094 == ""
+
+    model_unknown, reason_unknown = eng.get_probe_info(9999)
+    assert model_unknown is None and reason_unknown == ""
+
+
+async def test_quota_text_in_403_429_500_trips_port_breaker():
+    """403/429/500 响应体含配额文本时，均应触发端口熔断（reason=quota_text）并立即换端点。"""
+    for status in (403, 429, 500):
+        eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
+        tripped = spy_trip(eng)
+        calls = []
+
+        async def send_fn(member, info, _st=status):
+            calls.append(member.port)
+            if len(calls) == 1:
+                return fake_response(_st, '{"error":{"message":"insufficient credit balance"}}')
+            return fake_response(200, '{"ok":true}')
+
+        member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+        assert len(calls) == 2, f"{status}+配额词应立即换端点不重打同端点，实际 {calls}"
+        assert calls[0] != calls[1]
+        assert getattr(result, "status_code", None) == 200
+        assert tripped == [(calls[0], "quota_text")], f"{status}+配额词应熔断，实际 {tripped}"
+        stats = eng.get_stats()["virtual_models"]["agg:pair"]
+        failed_key = next(k for k in stats if k.startswith(f"{calls[0]}:"))
+        assert stats[failed_key]["error_types"].get("quota_text") == 1
+
+
+async def test_413_422_and_context_length_exceeded_pass_through_without_retrying():
+    """413 / 422 / context_length_exceeded 应直接透传给客户端，不重试也不熔断。"""
+    cases = [
+        (413, '{"error":"payload too large"}', "413_payload_too_large"),
+        (422, '{"error":"unprocessable entity"}', "422_validation"),
+        (400, '{"error":{"message":"maximum context_length_exceeded for model"}}', "context_length_exceeded"),
+    ]
+    for status, body, expected_code in cases:
+        eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
+        tripped = spy_trip(eng)
+        calls = []
+        resp_obj = fake_response(status, body)
+
+        async def send_fn(member, info, _r=resp_obj):
+            calls.append(member.port)
+            return _r
+
+        member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+        assert len(calls) == 1, f"{expected_code} 不应重试，实际 {calls}"
+        assert result is resp_obj
+        assert tripped == []
+        stats = eng.get_stats()["virtual_models"]["agg:pair"]
+        key = next(k for k in stats if k.startswith(f"{member.port}:"))
+        assert stats[key]["error_types"].get(expected_code) == 1
+
+
+async def test_524_and_529_fail_over_immediately_without_tripping():
+    """524 / 529 应立即换端点失败转移，不 sleep 同端点重试也不中止池/熔断。"""
+    for status, expected_code in ((524, "524_origin_timeout"), (529, "529_overloaded")):
+        sleeps = []
+
+        async def fake_sleep(sec):
+            sleeps.append(sec)
+
+        eng = AggregatorEngine(two_member_target(), rng=random.Random(1), sleep_fn=fake_sleep)
+        tripped = spy_trip(eng)
+        calls = []
+
+        async def send_fn(member, info, _st=status):
+            calls.append(member.port)
+            if len(calls) == 1:
+                return fake_response(_st, '{"error":"upstream overloaded/timeout"}')
+            return fake_response(200, '{"ok":true}')
+
+        member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+        assert len(calls) == 2 and calls[0] != calls[1], f"{status} 应立即换端点，实际 {calls}"
+        assert sleeps == [], f"{status} 不应同端点 sleep 重试"
+        assert tripped == []
+        assert getattr(result, "status_code", None) == 200
+        stats = eng.get_stats()["virtual_models"]["agg:pair"]
+        failed_key = next(k for k in stats if k.startswith(f"{calls[0]}:"))
+        assert stats[failed_key]["error_types"].get(expected_code) == 1
+
+
+async def test_status_code_none_non_string_classifies_as_502_failover():
+    """status_code=None 的非字符串破损响应对象应按 502_bad_gateway 换端点，绝不能当 success 返回。"""
+    eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
+    tripped = spy_trip(eng)
+    calls = []
+    broken_obj = types.SimpleNamespace(status_code=None, headers={"content-type": "application/json"}, text="broken")
+
+    async def send_fn(member, info):
+        calls.append(member.port)
+        if len(calls) == 1:
+            return broken_obj
+        return fake_response(200, '{"ok":true}')
+
+    member, result = await eng.route_request("agg:pair", session_id=None, send_fn=send_fn)
+    assert len(calls) == 2 and calls[0] != calls[1], f"非字符串 status_code=None 应换端点，实际 {calls}"
+    assert getattr(result, "status_code", None) == 200
+    assert tripped == []
+    stats = eng.get_stats()["virtual_models"]["agg:pair"]
+    failed_key = next(k for k in stats if k.startswith(f"{calls[0]}:"))
+    assert stats[failed_key]["error_types"].get("502_bad_gateway") == 1
+
+
+async def test_all_pools_exhausted_carries_last_decision_and_min_retry_after():
+    """AllPoolsExhausted 应携带 last_decision、各次尝试最小 retry_after 与 uniform_status。"""
+    target = two_member_target()
+    target["virtualModels"]["agg:pair"]["defaultRetries"] = 2
+
+    # 1. 全员 429 → uniform_status=True, retry_after 取最小值
+    eng1 = AggregatorEngine(target, rng=random.Random(1))
+    calls1 = []
+
+    async def send_429(member, info):
+        calls1.append(member.port)
+        ra = "9" if len(calls1) == 1 else "2"
+        return types.SimpleNamespace(
+            status_code=429,
+            headers={"content-type": "application/json", "Retry-After": ra},
+            text='{"error":{"message":"rate limited"}}',
+        )
+
+    try:
+        await eng1.route_request("agg:pair", session_id=None, send_fn=send_429)
+        raise AssertionError("应抛 AllPoolsExhausted")
+    except AllPoolsExhausted as e:
+        assert e.last_decision is not None
+        assert e.last_decision.http_status == 429
+        assert e.last_decision.error_code == "429_rate_limit"
+        assert e.retry_after == 2, f"应取最小 retry_after=2，实际 {e.retry_after}"
+        assert e.uniform_status is True
+
+    # 2. 混合失败（401 + 429）→ uniform_status=False, retry_after=4
+    eng2 = AggregatorEngine(target, rng=random.Random(1))
+    calls2 = []
+
+    async def send_mixed(member, info):
+        calls2.append(member.port)
+        if len(calls2) == 1:
+            return fake_response(401, '{"error":"bad token"}')
+        return types.SimpleNamespace(
+            status_code=429,
+            headers={"content-type": "application/json", "Retry-After": "4"},
+            text='{"error":"rate limited"}',
+        )
+
+    try:
+        await eng2.route_request("agg:pair", session_id=None, send_fn=send_mixed)
+        raise AssertionError("应抛 AllPoolsExhausted")
+    except AllPoolsExhausted as e:
+        assert e.last_decision is not None
+        assert e.retry_after == 4
+        assert e.uniform_status is False
+
+
+def test_note_request_passes_latency_ms_with_fallback():
+    """note_request 应把 latency_ms 作为关键字参数传给 _bump_aggregator_usage，并在旧签名时回退。"""
+    eng = AggregatorEngine(make_target(), rng=random.Random(1))
+    member = eng.pick_member("agg:haiku", session_id=None)
+
+    recorded_new = []
+    stub_new = types.ModuleType("server")
+
+    def bump_new(vm_id, port, model, outcome, error_type, *, latency_ms=None):
+        recorded_new.append((vm_id, port, model, outcome, error_type, latency_ms))
+
+    stub_new._bump_aggregator_usage = bump_new
+    saved = sys.modules.get("server")
+    sys.modules["server"] = stub_new
+    try:
+        eng.note_request(member, "ok", 42.5, vm_id="agg:haiku")
+        assert recorded_new == [("agg:haiku", 8082, "claude-haiku-4.5", "ok", None, 42.5)]
+
+        # 旧 5 参数签名抛 TypeError 时应回退成功
+        recorded_old = []
+
+        def bump_old(vm_id, port, model, outcome, error_type):
+            recorded_old.append((vm_id, port, model, outcome, error_type))
+
+        stub_new._bump_aggregator_usage = bump_old
+        eng.note_request(member, "err", 13.0, error_type="401_auth", vm_id="agg:haiku")
+        assert recorded_old == [("agg:haiku", 8082, "claude-haiku-4.5", "err", "401_auth")]
+    finally:
+        if saved is None:
+            sys.modules.pop("server", None)
+        else:
+            sys.modules["server"] = saved
+
+
+async def test_min_retry_after_ignores_non_rate_limit_statuses():
+    """408(默认 retry_after=1) / 502(默认 2) 不应覆盖 429(Retry-After=60) 的 min_retry_after。"""
+    target = two_member_target()
+    target["virtualModels"]["agg:pair"]["defaultRetries"] = 2
+
+    async def noop_sleep(_):
+        return None
+
+    eng = AggregatorEngine(target, rng=random.Random(1), sleep_fn=noop_sleep)
+    calls = []
+
+    async def send_429_then_408(member, info):
+        calls.append(member.port)
+        if len(calls) == 1:
+            return types.SimpleNamespace(
+                status_code=429,
+                headers={"content-type": "application/json", "Retry-After": "60"},
+                text='{"error":"rate limited"}',
+            )
+        return fake_response(408, '{"error":"timeout"}')
+
+    try:
+        await eng.route_request("agg:pair", session_id=None, send_fn=send_429_then_408)
+        raise AssertionError("应抛 AllPoolsExhausted")
+    except AllPoolsExhausted as e:
+        assert e.retry_after == 60, f"408 不应把 min_retry_after 拉低到 1，实际 {e.retry_after}"
+
+
+async def test_read_error_body_text_reads_sse_on_http_error_status_and_caps_max_bytes():
+    """status_code >= 400 且为 text/event-stream 时应读取错误体并受 max_bytes 限制。"""
+    eng = AggregatorEngine(two_member_target(), rng=random.Random(1))
+
+    class SseResp:
+        def __init__(self, status_code, payload: bytes, text_val: str):
+            self.status_code = status_code
+            self.headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+            self._payload = payload
+            self.text = text_val
+            self.aread_calls = 0
+
+        async def aread(self):
+            self.aread_calls += 1
+            return self._payload
+
+    sse_400 = SseResp(400, b"data: " + b"x" * 100, "data: " + "x" * 100)
+    body_400 = await eng._read_error_body_text(sse_400, max_bytes=20)
+    assert sse_400.aread_calls == 1
+    assert body_400 == "data: " + "x" * 14, repr(body_400)
+    assert eng._extract_body_text(sse_400).startswith("data: xxx")
+
+    sse_200 = SseResp(200, b"data: ok\n\n", "data: ok\n\n")
+    assert await eng._read_error_body_text(sse_200) == ""
+    assert sse_200.aread_calls == 0
+    assert eng._extract_body_text(sse_200) == ""
+
+
+async def test_http_adapter_case_insensitive_session_headers():
+    """http_adapter 应大小写不敏感提取 X-Session-Id / X-Conversation-Id 且不重复写入 x-session-id。"""
+    import importlib
+
+    captured_reqs = []
+
+    class FakeHttpResp:
+        status_code = 200
+        reason_phrase = "OK"
+        headers = {"content-type": "application/json"}
+
+        async def aread(self):
+            return b'{"ok":true}'
+
+        async def aclose(self):
+            pass
+
+    class FakeClient:
+        def build_request(self, method, url, headers=None, content=None):
+            captured_reqs.append((method, url, headers, content))
+            return (method, url, headers, content)
+
+        async def send(self, req, stream=True):
+            return FakeHttpResp()
+
+    class FakeWriter:
+        def __init__(self):
+            self.buf = bytearray()
+            self.closed = False
+
+        def write(self, data):
+            self.buf.extend(data)
+
+        async def drain(self):
+            pass
+
+        def is_closing(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+    async def fake_get_http_client():
+        return FakeClient()
+
+    async def fake_write_response(writer, resp, stats=None, **_kw):
+        return resp.status_code, None
+
+    target = two_member_target()
+    stub = types.ModuleType("server")
+    stub.get_http_client = fake_get_http_client
+    stub.logger = types.SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        debug=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+        exception=lambda *a, **k: None,
+    )
+    stub._PROXY_STRIP_RESP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-length"}
+    stub._TARGET_STATS = {}
+    stub._AGGREGATOR_ENGINE = AggregatorEngine(target, rng=random.Random(1))
+    stub._write_response = fake_write_response
+
+    saved_srv = sys.modules.get("server")
+    saved_adapter = sys.modules.pop("gateways.aggregator.http_adapter", None)
+    sys.modules["server"] = stub
+    try:
+        adapter = importlib.import_module("gateways.aggregator.http_adapter")
+        # 1) Mixed-case X-Session-Id is used for session stickiness AND not duplicated as x-session-id
+        await adapter._handle_aggregate_request(
+            None, FakeWriter(), target, "POST", "/v1/chat/completions", "/v1/chat/completions",
+            {"X-Session-Id": "sess-ci-1"}, b'{"model":"agg:pair","messages":[]}',
+        )
+        fwd1 = captured_reqs[-1][2]
+        session_keys_1 = [k for k in fwd1 if k.lower() == "x-session-id"]
+        assert session_keys_1 == ["X-Session-Id"], f"不应重复写 x-session-id，实际 {fwd1}"
+        assert fwd1["X-Session-Id"] == "sess-ci-1"
+        port1 = int(captured_reqs[-1][1].split(":")[2].split("/")[0])
+
+        # Same mixed-case session hits sticky member
+        await adapter._handle_aggregate_request(
+            None, FakeWriter(), target, "POST", "/v1/chat/completions", "/v1/chat/completions",
+            {"x-session-id": "sess-ci-1"}, b'{"model":"agg:pair","messages":[]}',
+        )
+        port2 = int(captured_reqs[-1][1].split(":")[2].split("/")[0])
+        assert port2 == port1, f"应命中粘性成员 {port1}，实际 {port2}"
+
+        # 2) Mixed-case X-Conversation-Id falls back into forwarded x-session-id
+        await adapter._handle_aggregate_request(
+            None, FakeWriter(), target, "POST", "/v1/chat/completions", "/v1/chat/completions",
+            {"X-Conversation-Id": "conv-ci-2"}, b'{"model":"agg:pair","messages":[]}',
+        )
+        fwd3 = captured_reqs[-1][2]
+        assert fwd3.get("x-session-id") == "conv-ci-2", fwd3
+    finally:
+        sys.modules.pop("gateways.aggregator.http_adapter", None)
+        if saved_adapter is not None:
+            sys.modules["gateways.aggregator.http_adapter"] = saved_adapter
+        if saved_srv is None:
+            sys.modules.pop("server", None)
+        else:
+            sys.modules["server"] = saved_srv
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

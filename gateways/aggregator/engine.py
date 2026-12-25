@@ -22,18 +22,33 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import OrderedDict
 import random
 import re
 import time
 from dataclasses import dataclass, field
 
+from gateways.errors import ErrorDecision, classify_error
+
 
 class AllPoolsExhausted(Exception):
     """默认池与降级池均尝试失败。"""
 
-    def __init__(self, message: str, last_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        last_error: Exception | None = None,
+        *,
+        last_decision: ErrorDecision | None = None,
+        retry_after: int | None = None,
+        uniform_status: bool = True,
+    ) -> None:
         super().__init__(message)
         self.last_error = last_error
+        self.last_decision = last_decision
+        self.retry_after = retry_after
+        self.uniform_status = uniform_status
 
 
 async def _discard_response(result) -> None:
@@ -53,37 +68,6 @@ async def _discard_response(result) -> None:
         await aclose()
     except Exception:  # noqa: BLE001 - 旁路清理，绝不影响主链路
         pass
-
-
-# 聚合网关失败分类表（状态码严格优先于文本）。
-# 命中此表的状态码直接返回对应分类，绝不回退到文本判断。
-_HTTP_STATUS_CLASSIFICATION: dict[int, str] = {
-    # 400/401/403 = 客户端侧/凭据/权限(WAF) 类问题：换端点重试即可，**绝不熔断**。
-    # 403 在 opencode-zen(8093) 上是 WAF 间歇性拦截（16s 级慢响应后 403），属瞬时故障；
-    # 旧实现把它当凭据类熔断，会把整个端口从所有虚拟模型里摘掉 300s，误伤面极大。
-    400: "retry_other",  # 400 often model-specific (e.g. reasoning_content), fallback may succeed
-    401: "retry_other",
-    402: "retry_other_or_fallback",  # 402 = 付费/欠费，是唯一按状态码熔断的
-    403: "retry_other",
-    404: "pass_through_to_client",
-    408: "retry_same",
-    422: "pass_through_to_client",
-    429: "retry_same",
-    500: "retry_same",
-    502: "retry_same",
-    503: "retry_same",
-    504: "retry_same",
-    508: "retry_same",
-}
-
-# retry_other_or_fallback 分类下的熔断原因（状态码 → reason）。
-# 不在表内（即由配额文本兜底命中）统一记为 "quota_text"。
-_RETRY_OTHER_REASONS: dict[int, str] = {
-    400: "400_client_error",
-    401: "401_auth",
-    402: "402_billing",
-    403: "403_forbidden",
-}
 
 
 @dataclass(frozen=True)
@@ -146,18 +130,28 @@ class _SessionEntry:
 
 
 class AggregatorEngine:
-    def __init__(self, target: dict, *, clock=None, rng: random.Random | None = None) -> None:
+    def __init__(
+        self,
+        target: dict,
+        *,
+        clock=None,
+        rng: random.Random | None = None,
+        sleep_fn=None,
+    ) -> None:
         self._clock = clock or time.time
         self._rng = rng or random.Random()
+        self._sleep_fn = sleep_fn or asyncio.sleep
         self._breakers: dict[int, BreakerState] = {}
-        self._sessions: dict[tuple[str, str], _SessionEntry] = {}
-        self._stats: dict[tuple[int, str], MemberStats] = {}
+        self._sessions: OrderedDict[tuple[str, str], _SessionEntry] = OrderedDict()
+        self._stats: dict[tuple[str, int, str], MemberStats] = {}
         self._session_hits = 0
         self._session_lookups = 0
         self._models: dict[str, _VirtualModelConfig] = {}
         self._quota_patterns: list[re.Pattern] = []
         self._session_ttl: float = 3600.0
         self._probe_interval: float = 300.0
+        self._retry_backoff_s: float = 0.05
+        self._max_sessions: int = 10000
         self._started_at: float = self._clock()
         self.reload(target)
 
@@ -176,6 +170,18 @@ class AggregatorEngine:
         fallback_retries_g = defaults.get("fallbackRetries", 1)
         self._session_ttl = float(defaults.get("sessionAffinityTtlSeconds", 3600))
         self._probe_interval = float(defaults.get("probeIntervalSeconds", 300))
+
+        try:
+            backoff_ms = float(defaults.get("retryBackoffMs", 50))
+        except (TypeError, ValueError):
+            backoff_ms = 50.0
+        self._retry_backoff_s = min(max(backoff_ms, 0.0), 5000.0) / 1000.0
+
+        try:
+            max_sessions = int(defaults.get("maxSessions", 10000))
+        except (TypeError, ValueError):
+            max_sessions = 10000
+        self._max_sessions = max(max_sessions, 1)
 
         patterns = target.get("quotaErrorPatterns", []) or []
         self._quota_patterns = [re.compile(p, re.IGNORECASE) for p in patterns]
@@ -209,11 +215,30 @@ class AggregatorEngine:
             if port not in known_ports:
                 del self._breakers[port]
 
-        # 清理会话缓存中指向已不存在虚拟模型的条目
+        # 清理/刷新会话缓存：已删除 VM 或已从 defaultPool 移除的成员删除，仍在的刷新成员定义
         for key in list(self._sessions.keys()):
             vm_id, _ = key
-            if vm_id not in self._models:
+            vm = self._models.get(vm_id)
+            if vm is None:
                 del self._sessions[key]
+                continue
+            entry = self._sessions[key]
+            new_member = next((m for m in vm.default_pool if m.key == entry.member.key), None)
+            if new_member is None:
+                del self._sessions[key]
+            else:
+                entry.member = new_member
+        self._evict_sessions_if_needed(self._clock())
+
+        # 裁剪不再属于任何虚拟模型（defaultPool 或 fallbackPool）的统计条目
+        valid_stat_keys: set[tuple[str, int, str]] = set()
+        for vm_id, vm in self._models.items():
+            for m in vm.default_pool + vm.fallback_pool:
+                valid_stat_keys.add((vm_id, m.port, m.model))
+                valid_stat_keys.add(("", m.port, m.model))
+        for skey in list(self._stats.keys()):
+            if skey not in valid_stat_keys:
+                del self._stats[skey]
 
     @staticmethod
     def _build_member(m: dict, default_weight: float) -> PoolMember:
@@ -275,6 +300,20 @@ class AggregatorEngine:
     def tripped_ports(self) -> dict[int, BreakerState]:
         return dict(self._breakers)
 
+    def get_probe_info(self, port: int) -> tuple[str | None, str]:
+        """返回端口探测所需的 (首个配置模型, 熔断原因)。defaultPool 优先于 fallbackPool。"""
+        breaker = self._breakers.get(port)
+        reason = breaker.reason if breaker is not None else ""
+        for vm in self._models.values():
+            for m in vm.default_pool:
+                if m.port == port:
+                    return m.model, reason
+        for vm in self._models.values():
+            for m in vm.fallback_pool:
+                if m.port == port:
+                    return m.model, reason
+        return None, reason
+
     # ─── 选择逻辑 ───
 
     def _available(self, pool: list[PoolMember]) -> list[PoolMember]:
@@ -310,14 +349,27 @@ class AggregatorEngine:
             return None
         if self._is_tripped(entry.member.port):
             return None
+        self._sessions.move_to_end(key)
         self._session_hits += 1
         return entry.member
+
+    def _evict_sessions_if_needed(self, now: float) -> None:
+        if len(self._sessions) <= self._max_sessions:
+            return
+        expired_keys = [k for k, v in self._sessions.items() if now >= v.expires_at]
+        for k in expired_keys:
+            del self._sessions[k]
+        while len(self._sessions) > self._max_sessions:
+            self._sessions.popitem(last=False)
 
     def _set_sticky(self, virtual_model_id: str, session_id: str | None, member: PoolMember) -> None:
         if session_id is None:
             return
+        now = self._clock()
         key = self._session_key(virtual_model_id, session_id)
-        self._sessions[key] = _SessionEntry(member=member, expires_at=self._clock() + self._session_ttl)
+        self._sessions[key] = _SessionEntry(member=member, expires_at=now + self._session_ttl)
+        self._sessions.move_to_end(key)
+        self._evict_sessions_if_needed(now)
 
     def pick_member(self, virtual_model_id: str, session_id: str | None) -> PoolMember:
         vm = self._require_vm(virtual_model_id)
@@ -342,327 +394,372 @@ class AggregatorEngine:
         body_text: str,
         quota_error_fn=None,
     ) -> str:
-        """分类一次失败的下游响应，供后续重试/熔断/降级使用。
-
-        判定优先级（严格）：状态码优先于文本。
-        1. 2xx 状态码 → "success"，绝不调用 quota_error_fn
-           （配额词可能出现在正常对话内容里，对 2xx 做文本兜底会误熔断）。
-        2. 状态码命中 _HTTP_STATUS_CLASSIFICATION → 直接返回映射分类，不看文本。
-        3. 状态码不在映射表（含 None 无状态码信号）→ 此时回退到文本：
-           用 quota_error_fn（None 时 self.quota_error）查配额词，命中返回
-           "retry_other_or_fallback"。
-           - None 且无状态码信号、文本也未命中 → 安全默认 "success"（裸字符串正常内容）
-           - 有状态码但未知且文本未命中 → "unclassified"
-        """
+        """委托统一契约 classify_error() 并映射为历史五分类字符串。"""
         if status_code is not None and 200 <= status_code < 300:
             return "success"
-        # 400 over capacity 是上游瞬时过载（与 429 同语义），绝不熔断，只换端点重试
-        if status_code == 400 and body_text and "over capacity" in body_text.lower():
-            return "retry_same"
-        if status_code is not None and status_code in _HTTP_STATUS_CLASSIFICATION:
-            return _HTTP_STATUS_CLASSIFICATION[status_code]
-        fn = quota_error_fn if quota_error_fn is not None else self.quota_error
-        if fn(body_text):
-            return "retry_other_or_fallback"
         if status_code is None:
-            return "success"  # 无状态码且文本未命中 → 安全默认成功
-        return "unclassified"  # 有状态码但未知且文本未命中 → unclassified
+            fn = quota_error_fn if quota_error_fn is not None else self.quota_error
+            return "retry_other_or_fallback" if fn(body_text) else "success"
 
-    async def route_request(self, virtual_model_id: str, session_id: str | None, send_fn):
-        vm = self._require_vm(virtual_model_id)
-        last_error: Exception | None = None
-        tried_ports: set[int] = set()
-        # 端口 → 该端口累计的 retry_same（408/5xx）次数。
-        # 第一次允许同端点重试（不加入 tried_ports），第二次起换端点。
-        retry_same_counts: dict[int, int] = {}
-
-        sticky = self._get_sticky(virtual_model_id, session_id)
-        # 本轮进入时的粘性成员快照。若粘性成员失败后换到了别的成员并成功，
-        # 必须把粘性确定性地重新生根到新成员（否则下一次请求还会先打已失败的旧成员）。
-        original_sticky_member = sticky
-        candidates_order: list[PoolMember] = []
-        if sticky is not None:
-            candidates_order.append(sticky)
-
-        attempts = max(vm.default_retries, 1)
-        attempt_no = 0
-        while attempt_no < attempts:
-            attempt_no += 1
-            member = None
-            if candidates_order:
-                member = candidates_order.pop(0)
+        if quota_error_fn is not None:
+            if quota_error_fn(body_text):
+                if not body_text and status_code not in (404, 408, 413, 422, 504, 524, 529):
+                    return "retry_other_or_fallback"
+                patterns: list[re.Pattern] = [re.compile(r"(?s).*")]
             else:
-                available = [m for m in self._available(vm.default_pool) if m.port not in tried_ports]
-                if not available:
-                    available = self._available(vm.default_pool)
-                if not available:
-                    break
-                member = self._weighted_choice(available)
+                patterns = []
+        else:
+            patterns = self._quota_patterns
 
-            if self._is_tripped(member.port):
-                # 粘性成员被熔断：需要重新选择并在成功后重粘
-                available = [m for m in self._available(vm.default_pool) if m.port not in tried_ports]
-                if not available:
-                    available = self._available(vm.default_pool)
-                if not available:
-                    break
-                member = self._weighted_choice(available)
+        decision = classify_error(status_code, body_text, quota_patterns=patterns)
+        if decision.pool_action == "trip_port_and_failover":
+            return "retry_other_or_fallback"
+        if decision.pool_action == "retry_same_then_failover":
+            return "retry_same"
+        if decision.pool_action == "failover_immediately":
+            return "retry_other"
+        if decision.error_code == "unclassified":
+            return "unclassified"
+        return "pass_through_to_client"
 
-            was_sticky = session_id is not None and self._sessions.get(
-                self._session_key(virtual_model_id, session_id)
-            ) is not None and self._sessions[self._session_key(virtual_model_id, session_id)].member == member
+    @staticmethod
+    def _record_decision(failure_state: dict | None, decision: ErrorDecision) -> None:
+        if failure_state is None:
+            return
+        failure_state["last_decision"] = decision
+        failure_state["seen_statuses"].add(decision.http_status)
+        if decision.http_status in (429, 503, 529) and decision.retry_after is not None:
+            cur = failure_state["min_retry_after"]
+            failure_state["min_retry_after"] = (
+                decision.retry_after if cur is None else min(cur, decision.retry_after)
+            )
+
+    @staticmethod
+    def _log_warning(msg: str) -> None:
+        try:
+            import server as _srv
+            _srv.logger.warning(msg)
+        except Exception:
+            pass
+
+    async def _run_pool(
+        self,
+        *,
+        pool: list[PoolMember],
+        retries: int,
+        pool_name: str,
+        virtual_model_id: str,
+        session_id: str | None,
+        send_fn,
+        sticky: PoolMember | None = None,
+        original_sticky_member: PoolMember | None = None,
+        last_error: Exception | None = None,
+        failure_state: dict | None = None,
+    ) -> tuple[tuple[PoolMember, object] | None, Exception | None]:
+        """在指定成员池内按统一 ErrorDecision 契约编排尝试与故障转移。"""
+        attempts = max(retries, 1)
+        tried_keys: set[tuple[int, str]] = set()
+        # (port, model) → 该成员累计的 retry_same（408/5xx）次数。
+        # 第一次允许同端点额外重试 1 次（不消耗 distinct member 次数），第二次起换端点。
+        retry_same_counts: dict[tuple[int, str], int] = {}
+        next_retry_member: PoolMember | None = None
+        pending_sticky = sticky
+        member_attempts = 0
+        call_no = 0
+        is_default = pool_name == "default"
+
+        while True:
+            if next_retry_member is not None:
+                member = next_retry_member
+                next_retry_member = None
+                if self._is_tripped(member.port):
+                    tried_keys.add(member.key)
+                    continue
+            else:
+                if member_attempts >= attempts:
+                    break
+                member = None
+                if pending_sticky is not None:
+                    cand = pending_sticky
+                    pending_sticky = None
+                    if not self._is_tripped(cand.port) and cand.key not in tried_keys:
+                        member = cand
+                if member is None:
+                    available = [m for m in self._available(pool) if m.key not in tried_keys]
+                    if not available:
+                        break
+                    member = self._weighted_choice(available)
+                member_attempts += 1
+
+            call_no += 1
+            was_sticky = False
+            if is_default and session_id is not None:
+                entry = self._sessions.get(self._session_key(virtual_model_id, session_id))
+                was_sticky = entry is not None and entry.member == member
 
             start = self._clock()
             try:
-                result = await send_fn(member, {"attempt": attempt_no, "pool": "default"})
+                result = await send_fn(member, {"attempt": call_no, "pool": pool_name})
             except Exception as e:  # noqa: BLE001 - 成员失败即重试，非本引擎逻辑错误
                 last_error = e
-                tried_ports.add(member.port)
-                self.note_request(member, "err", (self._clock() - start) * 1000, vm_id=virtual_model_id)
-                import server as _srv
-
-                _srv.logger.warning(
-                    f"[aggregator] member request failed (pool=default): "
+                if failure_state is not None:
+                    failure_state["seen_statuses"].add(None)
+                tried_keys.add(member.key)
+                self.note_request(
+                    member,
+                    "err",
+                    (self._clock() - start) * 1000,
+                    error_type=type(e).__name__,
+                    vm_id=virtual_model_id,
+                )
+                self._log_warning(
+                    f"[aggregator] member request failed (pool={pool_name}): "
                     f"port={member.port} model={member.model} vm={virtual_model_id} "
-                    f"attempt={attempt_no}: {type(e).__name__}: {e}"
+                    f"attempt={call_no}: {type(e).__name__}: {e}"
                 )
                 continue
 
             latency_ms = (self._clock() - start) * 1000
             status_code = getattr(result, "status_code", None)
-            # 惰性 body 读取：仅当状态码能确定分类（2xx 或命中映射表）时才不需要 body；
-            # None 状态码无成功/分类信号，需要文本兜底，也必须读 body
-            if status_code is not None and (200 <= status_code < 300 or status_code in _HTTP_STATUS_CLASSIFICATION):
-                body_text = ""
-            else:
-                body_text = self._extract_body_text(result)
-            classification = self.classify_failure(status_code, body_text, self.quota_error)
 
-            # D. 成功（2xx / 无状态码）—— 唯一成功路径
-            if classification == "success":
-                tried_ports.add(member.port)
-                self.note_request(member, "ok", latency_ms, vm_id=virtual_model_id)
-                # 首次建立粘性，或粘性成员失败后换到了新成员 → 重新生根到当前成功成员
-                if not was_sticky or member != original_sticky_member:
+            # 2xx 永不读 body，直接视为成功
+            if status_code is not None and 200 <= status_code < 300:
+                tried_keys.add(member.key)
+                self.note_request(
+                    member,
+                    "ok" if is_default else "degraded",
+                    latency_ms,
+                    vm_id=virtual_model_id,
+                )
+                if is_default and (not was_sticky or member != original_sticky_member):
                     self._set_sticky(virtual_model_id, session_id, member)
-                return member, result
+                return (member, result), last_error
 
-            # A0. 400/401/403 客户端·凭据·权限(WAF) 类：换端点重试，但**绝不熔断**。
-            # 熔断只保留给真正的欠费（402 或配额文本命中），见下方 A 分支。
-            if classification == "retry_other":
-                reason = (
-                    _RETRY_OTHER_REASONS.get(status_code, "client_error")
-                    if isinstance(status_code, int)
-                    else "client_error"
-                )
-                tried_ports.add(member.port)
-                self.note_request(member, "err", latency_ms, error_type=reason, vm_id=virtual_model_id)
-                last_error = RuntimeError(f"{reason} on port {member.port}")
-                await _discard_response(result)
-                continue
-
-            # A. 欠费/配额耗尽类：熔断该端口 + 换端点
-            if classification == "retry_other_or_fallback":
-                reason = (
-                    _RETRY_OTHER_REASONS.get(status_code, "quota_text")
-                    if isinstance(status_code, int)
-                    else "quota_text"
-                )
-                tried_ports.add(member.port)
-                self.trip(member.port, reason)
-                self.note_request(member, "err", latency_ms, error_type=reason, vm_id=virtual_model_id)
-                last_error = RuntimeError(f"{reason} on port {member.port}")
-                await _discard_response(result)
-                continue
-
-            if classification == "retry_same":
-                # B1. 429 账号级限流 / 400 over capacity：立刻换端点，但绝不熔断
-                #     （限流/瞬时过载会自行恢复，trip 300s 会误伤共享该端口的其他虚拟模型/会话）
-                if status_code == 429 or status_code == 400:
-                    err_type = "429_rate_limit" if status_code == 429 else "400_over_capacity"
-                    tried_ports.add(member.port)
-                    self.note_request(member, "err", latency_ms, error_type=err_type, vm_id=virtual_model_id)
-                    last_error = RuntimeError(f"{err_type} on port {member.port}")
+            # 兼容注入裸字符串（str 且无 status_code）的测试替身：
+            # 命中 quota_error → 熔断并故障转移；否则视为正常应答。
+            if status_code is None and isinstance(result, str):
+                if self.quota_error(result[:16384]):
+                    decision = ErrorDecision(
+                        http_status=402,
+                        error_type="billing_error",
+                        error_code="quota_text",
+                        message=result[:300],
+                        retry_after=None,
+                        pool_action="trip_port_and_failover",
+                        is_billing_quota=True,
+                    )
+                    tried_keys.add(member.key)
+                    self.trip(member.port, decision.error_code)
+                    self.note_request(
+                        member, "err", latency_ms, error_type=decision.error_code, vm_id=virtual_model_id
+                    )
+                    last_error = RuntimeError(f"{decision.error_code} on port {member.port}")
+                    self._record_decision(failure_state, decision)
                     await _discard_response(result)
                     continue
+                tried_keys.add(member.key)
+                self.note_request(
+                    member,
+                    "ok" if is_default else "degraded",
+                    latency_ms,
+                    vm_id=virtual_model_id,
+                )
+                if is_default and (not was_sticky or member != original_sticky_member):
+                    self._set_sticky(virtual_model_id, session_id, member)
+                return (member, result), last_error
 
-                # B2. 408/5xx 网络抖动：同端点重试一次，仍失败才换端点；全程不熔断
-                count = retry_same_counts.get(member.port, 0) + 1
-                retry_same_counts[member.port] = count
+            # 所有非 2xx（以及非字符串的 status_code=None 破损响应）读取有界错误体（<=16KB，非 SSE）
+            body_text = await self._read_error_body_text(result)
+            decision = classify_error(
+                status_code,
+                body_text,
+                headers=getattr(result, "headers", None),
+                quota_patterns=self._quota_patterns,
+            )
+
+            # A. 欠费/配额耗尽：仅 is_billing_quota=True 时熔断端口 + 换端点
+            if decision.pool_action == "trip_port_and_failover":
+                tried_keys.add(member.key)
+                if decision.is_billing_quota:
+                    self.trip(member.port, decision.error_code)
+                self.note_request(
+                    member, "err", latency_ms, error_type=decision.error_code, vm_id=virtual_model_id
+                )
+                last_error = RuntimeError(f"{decision.error_code} on port {member.port}")
+                self._record_decision(failure_state, decision)
+                await _discard_response(result)
+                continue
+
+            # B. 立即换端点（400/401/403/429/504/524/529/None->502），绝不熔断
+            if decision.pool_action == "failover_immediately":
+                tried_keys.add(member.key)
+                self.note_request(
+                    member, "err", latency_ms, error_type=decision.error_code, vm_id=virtual_model_id
+                )
+                last_error = RuntimeError(f"{decision.error_code} on port {member.port}")
+                self._record_decision(failure_state, decision)
+                await _discard_response(result)
+                continue
+
+            # C. 408/500/502/503：同端点额外重试 1 次（不消耗 distinct 次数），仍失败才换端点
+            if decision.pool_action == "retry_same_then_failover":
+                count = retry_same_counts.get(member.key, 0) + 1
+                retry_same_counts[member.key] = count
                 if count == 1:
-                    # 不加入 tried_ports，并把该成员放回候选队首 → 下一轮确定性地
-                    # 重新选中同一端口，真实实现"同端点重试 1 次"语义
-                    tried_ports.discard(member.port)
-                    candidates_order.insert(0, member)
-                    self.note_request(member, "err", latency_ms, error_type=f"{status_code}_transient", vm_id=virtual_model_id)
+                    next_retry_member = member
+                    self.note_request(
+                        member,
+                        "err",
+                        latency_ms,
+                        error_type=f"{status_code}_transient",
+                        vm_id=virtual_model_id,
+                    )
+                    self._record_decision(failure_state, decision)
                     await _discard_response(result)
+                    if self._retry_backoff_s > 0:
+                        await self._sleep_fn(self._retry_backoff_s)
                     continue
-                tried_ports.add(member.port)
-                self.note_request(member, "err", latency_ms, error_type="5xx_persistent", vm_id=virtual_model_id)
-                last_error = RuntimeError(f"5xx_persistent on port {member.port}")
+                tried_keys.add(member.key)
+                persistent_label = f"{status_code}_persistent" if status_code == 408 else "5xx_persistent"
+                self.note_request(
+                    member, "err", latency_ms, error_type=persistent_label, vm_id=virtual_model_id
+                )
+                last_error = RuntimeError(f"{persistent_label} on port {member.port}")
+                self._record_decision(failure_state, decision)
                 await _discard_response(result)
                 continue
 
-            # C. pass_through_to_client / unclassified：不重试、不换端点、不熔断
-            if classification == "unclassified":
-                import server as _srv
+            # D. pass_through（404 / context_length_exceeded / 413 / 422 / unclassified）
+            tried_keys.add(member.key)
+            # 404 在异构池内若有其他未尝试且可用的成员（且仍有尝试配额），先换端点再透传
+            if status_code == 404 and member_attempts < attempts:
+                has_other_untried = any(m.key not in tried_keys for m in self._available(pool))
+                if has_other_untried:
+                    self.note_request(
+                        member,
+                        "err",
+                        latency_ms,
+                        error_type="404_not_found",
+                        vm_id=virtual_model_id,
+                    )
+                    last_error = RuntimeError(f"404 on port {member.port} model {member.model}")
+                    self._record_decision(failure_state, decision)
+                    await _discard_response(result)
+                    continue
 
-                _srv.logger.warning(
+            if decision.error_code == "unclassified":
+                self._log_warning(
                     f"[aggregator] unclassified failure: port={member.port} "
                     f"model={member.model} status={status_code} "
                     f"body_prefix={body_text[:200]!r}"
                 )
-            tried_ports.add(member.port)
-            self.note_request(member, "err", latency_ms, error_type=classification, vm_id=virtual_model_id)
-            return member, result
+            self.note_request(
+                member, "err", latency_ms, error_type=decision.error_code, vm_id=virtual_model_id
+            )
+            return (member, result), last_error
 
-        # 降级池：与默认池使用完全一致的 classify_failure 五分类语义
-        # （429 / 5xx 持续失败同样绝不熔断——两个池的"不熔断"语义必须一致）。
-        # 唯一差异：成功记 "degraded" 且不更新会话粘性（模块头设计原则第 4 条）。
+        return None, last_error
+
+    async def route_request(self, virtual_model_id: str, session_id: str | None, send_fn):
+        vm = self._require_vm(virtual_model_id)
+        sticky = self._get_sticky(virtual_model_id, session_id)
+        failure_state: dict = {
+            "last_decision": None,
+            "min_retry_after": None,
+            "seen_statuses": set(),
+        }
+        found, last_error = await self._run_pool(
+            pool=vm.default_pool,
+            retries=vm.default_retries,
+            pool_name="default",
+            virtual_model_id=virtual_model_id,
+            session_id=session_id,
+            send_fn=send_fn,
+            sticky=sticky,
+            original_sticky_member=sticky,
+            failure_state=failure_state,
+        )
+        if found is not None:
+            return found
+
         if vm.fallback_pool:
-            fb_attempts = max(vm.fallback_retries, 1)
-            fb_tried: set[int] = set()
-            # 独立于默认池的计数器/候选队列，避免跨池计数污染（fallbackPool 可能引用同端口）
-            fb_retry_same_counts: dict[int, int] = {}
-            fb_candidates_order: list[PoolMember] = []
-            attempt_no = 0
-            while attempt_no < fb_attempts:
-                attempt_no += 1
-                if fb_candidates_order:
-                    member = fb_candidates_order.pop(0)
-                    if self._is_tripped(member.port):
-                        continue
-                else:
-                    available = [m for m in self._available(vm.fallback_pool) if m.port not in fb_tried]
-                    if not available:
-                        available = self._available(vm.fallback_pool)
-                    if not available:
-                        break
-                    member = self._weighted_choice(available)
-                start = self._clock()
-                try:
-                    result = await send_fn(member, {"attempt": attempt_no, "pool": "fallback"})
-                except Exception as e:  # noqa: BLE001
-                    last_error = e
-                    fb_tried.add(member.port)
-                    self.note_request(member, "err", (self._clock() - start) * 1000, vm_id=virtual_model_id)
-                    import server as _srv
+            found, last_error = await self._run_pool(
+                pool=vm.fallback_pool,
+                retries=vm.fallback_retries,
+                pool_name="fallback",
+                virtual_model_id=virtual_model_id,
+                session_id=session_id,
+                send_fn=send_fn,
+                last_error=last_error,
+                failure_state=failure_state,
+            )
+            if found is not None:
+                return found
 
-                    _srv.logger.warning(
-                        f"[aggregator] member request failed (pool=fallback): "
-                        f"port={member.port} model={member.model} vm={virtual_model_id} "
-                        f"attempt={attempt_no}: {type(e).__name__}: {e}"
-                    )
-                    continue
-
-                latency_ms = (self._clock() - start) * 1000
-                status_code = getattr(result, "status_code", None)
-                # 惰性 body 读取：仅当状态码能确定分类（2xx 或命中映射表）时才不需要 body；
-                # None 状态码无成功/分类信号，需要文本兜底，也必须读 body
-                if status_code is not None and (200 <= status_code < 300 or status_code in _HTTP_STATUS_CLASSIFICATION):
-                    body_text = ""
-                else:
-                    body_text = self._extract_body_text(result)
-                classification = self.classify_failure(status_code, body_text, self.quota_error)
-
-                # D. 成功（2xx / 无状态码）—— 降级池成功记 degraded，且不更新会话粘性
-                if classification == "success":
-                    fb_tried.add(member.port)
-                    self.note_request(member, "degraded", latency_ms, vm_id=virtual_model_id)
-                    return member, result
-
-                # A0. 400/401/403 客户端·凭据·权限(WAF) 类：换端点，但**绝不熔断**
-                # （与默认池同语义：熔断只留给 402 / 配额文本）
-                if classification == "retry_other":
-                    reason = (
-                        _RETRY_OTHER_REASONS.get(status_code, "client_error")
-                        if isinstance(status_code, int)
-                        else "client_error"
-                    )
-                    fb_tried.add(member.port)
-                    self.note_request(member, "err", latency_ms, error_type=reason, vm_id=virtual_model_id)
-                    last_error = RuntimeError(f"{reason} on port {member.port}")
-                    await _discard_response(result)
-                    continue
-
-                # A. 欠费/配额耗尽类：熔断该端口 + 换端点
-                if classification == "retry_other_or_fallback":
-                    reason = (
-                        _RETRY_OTHER_REASONS.get(status_code, "quota_text")
-                        if isinstance(status_code, int)
-                        else "quota_text"
-                    )
-                    fb_tried.add(member.port)
-                    self.trip(member.port, reason)
-                    self.note_request(member, "err", latency_ms, error_type=reason, vm_id=virtual_model_id)
-                    last_error = RuntimeError(f"{reason} on port {member.port}")
-                    await _discard_response(result)
-                    continue
-
-                if classification == "retry_same":
-                    # B1. 429 账号级限流：立刻换端点，但绝不熔断
-                    if status_code == 429:
-                        fb_tried.add(member.port)
-                        self.note_request(member, "err", latency_ms, error_type="429_rate_limit", vm_id=virtual_model_id)
-                        last_error = RuntimeError(f"429_rate_limit on port {member.port}")
-                        await _discard_response(result)
-                        continue
-
-                    # B2. 408/5xx 网络抖动：同端点重试一次，仍失败才换端点；全程不熔断
-                    count = fb_retry_same_counts.get(member.port, 0) + 1
-                    fb_retry_same_counts[member.port] = count
-                    if count == 1:
-                        fb_tried.discard(member.port)
-                        fb_candidates_order.insert(0, member)
-                        self.note_request(member, "err", latency_ms, error_type=f"{status_code}_transient", vm_id=virtual_model_id)
-                        await _discard_response(result)
-                        continue
-                    fb_tried.add(member.port)
-                    self.note_request(member, "err", latency_ms, error_type="5xx_persistent", vm_id=virtual_model_id)
-                    last_error = RuntimeError(f"5xx_persistent on port {member.port}")
-                    await _discard_response(result)
-                    continue
-
-                # C. pass_through_to_client / unclassified：不重试、不换端点、不熔断
-                if classification == "unclassified":
-                    import server as _srv
-
-                    _srv.logger.warning(
-                        f"[aggregator] unclassified failure: port={member.port} "
-                        f"model={member.model} status={status_code} "
-                        f"body_prefix={body_text[:200]!r}"
-                    )
-                fb_tried.add(member.port)
-                self.note_request(member, "err", latency_ms, error_type=classification, vm_id=virtual_model_id)
-                return member, result
-
+        seen = failure_state["seen_statuses"]
+        last_decision = failure_state["last_decision"]
+        uniform_status = (
+            len(seen) == 1
+            and next(iter(seen)) is not None
+            and last_decision is not None
+        )
         raise AllPoolsExhausted(
-            f"虚拟模型 {virtual_model_id!r} 默认池与降级池均失败", last_error=last_error
+            f"虚拟模型 {virtual_model_id!r} 默认池与降级池均失败",
+            last_error=last_error,
+            last_decision=last_decision,
+            retry_after=failure_state["min_retry_after"],
+            uniform_status=uniform_status,
         )
 
     # ─── 统计 ───
 
     @staticmethod
-    def _extract_body_text(result) -> str:
-        """提取响应文本用于配额检测。
+    def _is_sse_non_error(result) -> bool:
+        status_code = getattr(result, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool) and status_code >= 400:
+            return False
+        headers = getattr(result, "headers", None)
+        if headers is None:
+            return False
+        ct = ""
+        if hasattr(headers, "get"):
+            ct = headers.get("content-type", "") or headers.get("Content-Type", "")
+        if not ct and hasattr(headers, "items"):
+            for k, v in headers.items():
+                if str(k).lower() == "content-type":
+                    ct = v
+                    break
+        return "text/event-stream" in str(ct).lower()
 
-        - str：直接用（测试注入的 fake send_fn）
-        - httpx 流式响应（stream=True 未 read）：.text 会抛异常，返回 "" 跳过检测
-          （真实场景的配额检测由 server.py 的非流式路径负责）
-        - 其他对象：str() 兜底
+    @staticmethod
+    async def _read_error_body_text(result, max_bytes: int = 16384) -> str:
+        """异步读取非 2xx 错误响应体文本。
+
+        仅在非 text/event-stream 或 status_code >= 400 时读取，绝不消费 2xx/<400 SSE 流。
         """
         if isinstance(result, str):
-            return result
-        # 流式响应（httpx stream=True 未 read）的提前判断：content-type 含
-        # text/event-stream 直接返回 ""，避免访问 .text 触发 httpx.ResponseNotRead
-        # 异常（虽被下方 try/except 兜底，但无谓异常路径会污染日志）。
-        # 核心约束：绝不调用 .aread()/.read() 消费流式 body，否则会破坏
-        # http_adapter 的 _write_response 流式转发（body 只能被下游读一次）。
-        headers = getattr(result, "headers", None)
-        if headers is not None:
-            ct = headers.get("content-type", "") if hasattr(headers, "get") else ""
-            if "text/event-stream" in ct:
+            return result[:max_bytes]
+        if AggregatorEngine._is_sse_non_error(result):
+            return ""
+        aread = getattr(result, "aread", None)
+        if callable(aread) and getattr(result, "_content", None) is None:
+            try:
+                raw = await aread()
+                if isinstance(raw, bytes):
+                    return raw[:max_bytes].decode("utf-8", errors="replace")
+                if isinstance(raw, str):
+                    return raw[:max_bytes]
+            except Exception:
                 return ""
+        return AggregatorEngine._extract_body_text(result)[:max_bytes]
+
+    @staticmethod
+    def _extract_body_text(result) -> str:
+        """提取响应文本用于配额检测（同步兜底）。"""
+        if isinstance(result, str):
+            return result
+        if AggregatorEngine._is_sse_non_error(result):
+            return ""
         try:
             text = getattr(result, "text", None)
             if text is None:
@@ -680,7 +777,8 @@ class AggregatorEngine:
         *,
         vm_id: str | None = None,
     ) -> None:
-        stats = self._stats.setdefault(member.key, MemberStats())
+        stat_vm = vm_id or ""
+        stats = self._stats.setdefault((stat_vm, member.port, member.model), MemberStats())
         stats.requests += 1
         if outcome == "ok":
             stats.ok += 1
@@ -696,7 +794,17 @@ class AggregatorEngine:
         # 旁路：同步累加进 server._AGGREGATOR_ACCUM（异常绝不影响主链路；与 server._bump_model_stats 同风格）
         try:
             import server as _srv
-            _srv._bump_aggregator_usage(vm_id, member.port, member.model, outcome, error_type)
+            try:
+                _srv._bump_aggregator_usage(
+                    vm_id,
+                    member.port,
+                    member.model,
+                    outcome,
+                    error_type,
+                    latency_ms=latency_ms,
+                )
+            except TypeError:
+                _srv._bump_aggregator_usage(vm_id, member.port, member.model, outcome, error_type)
         except Exception:
             pass
 
@@ -714,7 +822,9 @@ class AggregatorEngine:
         for vm_id, vm in self._models.items():
             members_stats = {}
             for m in vm.default_pool + vm.fallback_pool:
-                s = self._stats.get(m.key)
+                s = self._stats.get((vm_id, m.port, m.model))
+                if s is None:
+                    s = self._stats.get(("", m.port, m.model))
                 if s is not None:
                     members_stats[f"{m.port}:{m.model}"] = s.as_dict()
             per_vm[vm_id] = members_stats

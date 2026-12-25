@@ -119,11 +119,9 @@ def init_db() -> bool:
         with conn:
             for sql in _ALL_CREATE_TABLE_SQL:
                 conn.execute(sql)
-            # 既有库迁移：usage_daily 补 error_types 列（列已存在时 sqlite 抛 duplicate column，吞掉）
-            try:
-                conn.execute("ALTER TABLE usage_daily ADD COLUMN error_types TEXT NOT NULL DEFAULT '{}'")
-            except Exception:
-                pass
+            # 既有库迁移：usage_daily 补 error_types 列，aggregator_daily 补 latency 列（幂等）
+            _ensure_usage_error_types_column(conn)
+            _ensure_aggregator_columns(conn)
         return True
     except Exception as e:
         _log().warning(f"usage_store: init_db failed ({USAGE_DB_PATH}): {e}")
@@ -153,6 +151,18 @@ def _ensure_usage_error_types_column(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE usage_daily ADD COLUMN error_types TEXT NOT NULL DEFAULT '{}'")
     except Exception:
         pass
+
+
+def _ensure_aggregator_columns(conn: sqlite3.Connection) -> None:
+    """对既有 aggregator_daily 表补 latency_sum_ms / latency_count 列（幂等）。"""
+    for col_def in (
+        "latency_sum_ms INTEGER NOT NULL DEFAULT 0",
+        "latency_count INTEGER NOT NULL DEFAULT 0",
+    ):
+        try:
+            conn.execute(f"ALTER TABLE aggregator_daily ADD COLUMN {col_def}")
+        except Exception:
+            pass
 
 
 def upsert_day(date: str, label: str, model: str, delta: Dict[str, Any]) -> bool:
@@ -212,6 +222,10 @@ def get_trend(days: int) -> Dict[str, Dict[str, Any]]:
     返回 {date: {requests, ok, err, translated429, prompt_tokens, completion_tokens,
     error_types(合并 dict)}}，按 date 升序。无数据或 DB 异常返回空 dict。
 
+    usage_daily 同时存有 label 维度的伪行 (label, "__target__") 与按模型行 (label, model)：
+    当同 (date, label) 存在真实模型行时排除 "__target__"，避免 requests/translated429 双计；
+    若某 (date, label) 仅有 "__target__"（无模型行或仅有请求数为 0 的 "_unknown" 错误行），
+    则保留 "__target__" 计数。
     error_types 不是数值列，不能 SUM——按 date 分组的多行 (label, model) 各自的
     JSON 逐 key 合并（同 get_aggregator_trend），故这里不做 SQL GROUP BY，
     改为按行读出后在 Python 侧聚合。
@@ -221,7 +235,7 @@ def get_trend(days: int) -> Dict[str, Dict[str, Any]]:
     except (TypeError, ValueError):
         n = 1
     sql = (
-        "SELECT date, "
+        "SELECT date, label, model, "
         + ", ".join(_COUNTER_FIELDS)
         + ", error_types FROM usage_daily"
         " WHERE date >= date('now', 'localtime', ?) AND date <= date('now', 'localtime')"
@@ -235,26 +249,41 @@ def get_trend(days: int) -> Dict[str, Dict[str, Any]]:
             conn.execute(_CREATE_TABLE_SQL)
             _ensure_usage_error_types_column(conn)
             rows = conn.execute(sql, (f"-{n - 1} day",)).fetchall()
-        out: Dict[str, Dict[str, Any]] = {}
+        # 按 (date, label) 分桶，判断是否已有真实模型行，防止 "__target__" 伪行双计
+        buckets: Dict[tuple, list] = {}
+        date_order: list = []
         for row in rows:
-            d = row[0]
-            if d not in out:
-                agg: Dict[str, Any] = {f: 0 for f in _COUNTER_FIELDS}
-                agg["error_types"] = {}
-                out[d] = agg
+            d, lbl = row[0], row[1]
+            if d not in date_order:
+                date_order.append(d)
+            buckets.setdefault((d, lbl), []).append(row)
+
+        out: Dict[str, Dict[str, Any]] = {}
+        for d in date_order:
+            out[d] = {f: 0 for f in _COUNTER_FIELDS}
+            out[d]["error_types"] = {}
+
+        for (d, _lbl), grp_rows in buckets.items():
+            has_real_model = any(
+                r[2] != "__target__" and (r[2] != "_unknown" or _int(r[3]) > 0)
+                for r in grp_rows
+            )
             agg = out[d]
-            for i, f in enumerate(_COUNTER_FIELDS):
-                agg[f] += _int(row[i + 1])
-            # error_types JSON 逐 key 合并（跨同日多行 label/model）
-            try:
-                raw = row[len(_COUNTER_FIELDS) + 1]
-                et = json.loads(raw) if raw else {}
-                if isinstance(et, dict):
-                    for k, v in et.items():
-                        k = str(k)
-                        agg["error_types"][k] = agg["error_types"].get(k, 0) + _int(v)
-            except Exception:
-                pass
+            for row in grp_rows:
+                if has_real_model and row[2] == "__target__":
+                    continue
+                for i, f in enumerate(_COUNTER_FIELDS):
+                    agg[f] += _int(row[i + 3])
+                # error_types JSON 逐 key 合并（跨同日多行 label/model）
+                try:
+                    raw = row[len(_COUNTER_FIELDS) + 3]
+                    et = json.loads(raw) if raw else {}
+                    if isinstance(et, dict):
+                        for k, v in et.items():
+                            k = str(k)
+                            agg["error_types"][k] = agg["error_types"].get(k, 0) + _int(v)
+                except Exception:
+                    pass
         return out
     except Exception as e:
         _log().warning(f"usage_store: get_trend failed (days={days}): {e}")
@@ -387,6 +416,7 @@ def upsert_aggregator_day(date: str, vm_id: str, member: str, delta: Dict[str, A
         assert conn is not None
         with conn:
             conn.execute(_CREATE_TABLE_AGGREGATOR_SQL)
+            _ensure_aggregator_columns(conn)
             # 读取原 error_types 以合并累加
             cur = conn.execute(
                 "SELECT error_types FROM aggregator_daily WHERE date=? AND vm_id=? AND member=?",
@@ -445,6 +475,7 @@ def get_aggregator_trend(days: int) -> Dict[str, Dict[str, Any]]:
         assert conn is not None
         with conn:
             conn.execute(_CREATE_TABLE_AGGREGATOR_SQL)
+            _ensure_aggregator_columns(conn)
             rows = conn.execute(sql, (f"-{n - 1} day",)).fetchall()
         out: Dict[str, Dict[str, Any]] = {}
         for row in rows:

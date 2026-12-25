@@ -9,6 +9,7 @@ from gateways.copilot import (
     _copilot_responses_to_chat_body,
     _write_copilot_responses_stream,
 )
+from gateways.thinking import clamp_effort
 
 
 def _open_go_is_responses_model(model: str) -> bool:
@@ -43,16 +44,18 @@ def open_go_should_use_responses(target: dict, raw_path: str, model: str | None,
 
 def open_go_chat_to_responses(body: dict) -> dict:
     out = _copilot_chat_to_responses_body(body)
+    # opencode.ai/open-go rejects `user` with HTTP 400: Unsupported request field(s): user
+    out.pop("user", None)
     # Muse 在 Go 网关上要求 max_output_tokens >= 16，否则直接 400
     # 上游错误：`max_output_tokens` The number must be `>= 16`.
     # 代理侧兜底：过小的请求按最小值 16 提升，避免把客户端的 4/10 透传导致必失败
     if "max_output_tokens" in out and isinstance(out["max_output_tokens"], int) and out["max_output_tokens"] < 16:
         out["max_output_tokens"] = 16
-    # Go 网关对 muse 的 reasoning.effort 仅接受 none/minimal/low/medium/high，不接受 max
+    # Go 网关对 muse 的 reasoning.effort 仅接受 none/minimal/low/medium/high，不接受 xhigh/max
     # 上游错误：`reasoning.effort`: unknown variant `max`, expected one of `none`, `minimal`, `low`, `medium`, `high`
-    # 代理侧兜底：max → high
-    if isinstance(out.get("reasoning"), dict) and out["reasoning"].get("effort") == "max":
-        out["reasoning"]["effort"] = "high"
+    # 代理侧兜底：高于 high 的级别（xhigh/max）统一钳制为 high
+    if isinstance(out.get("reasoning"), dict) and isinstance(out["reasoning"].get("effort"), str):
+        out["reasoning"]["effort"] = clamp_effort(out["reasoning"]["effort"], "high")
     return out
 
 
@@ -60,5 +63,5 @@ def open_go_responses_to_chat(resp: dict, model: str) -> dict:
     return _copilot_responses_to_chat_body(resp, model)
 
 
-async def open_go_write_responses_stream(writer, resp, model: str, label: str):
-    await _write_copilot_responses_stream(writer, resp, model, label)
+async def open_go_write_responses_stream(writer, resp, model: str, label: str) -> bool:
+    return await _write_copilot_responses_stream(writer, resp, model, label)

@@ -19,9 +19,11 @@ _has_enabled_target_with_handler），天然随热重载生效。
 
 import asyncio
 import inspect
+import math
 import os
 import time
-from typing import Dict, List, Optional
+import weakref
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 
@@ -83,6 +85,99 @@ _ANTHROPIC_ENTRY_PORT = 8081
 _DOWNSTREAM_MODELS_CACHE: Optional[List[dict]] = None
 _DOWNSTREAM_MODELS_CACHE_TIME: float = 0
 _MODELS_CACHE_TTL: float = 300.0  # 5 分钟
+_DOWNSTREAM_MODELS_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+# target 实时模型列表缓存（编辑弹框 / prune-models 用）
+_LIVE_MODELS_CACHE_TTL: float = 300.0
+_LIVE_MODELS_CACHE: Dict[str, Tuple[float, str, List[str]]] = {}  # cache_key -> (monotonic_ts, url, ids)
+_LIVE_MODEL_FREE_CACHE: Dict[str, Tuple[float, str, Dict[str, bool]]] = {}  # cache_key -> (monotonic_ts, url, {id: is_free})
+_LIVE_MODELS_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _get_loop_lock(store: weakref.WeakKeyDictionary, key: str) -> asyncio.Lock:
+    """Return an asyncio.Lock bound to the current running event loop."""
+    loop = asyncio.get_running_loop()
+    locks = store.setdefault(loop, {})
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    return lock
+
+
+def _live_models_url_and_key(target: dict) -> Tuple[str, str]:
+    """Derive upstream /models URL and cache key for a target."""
+    host = target.get("targetHost") or ""
+    if not host:
+        return "", ""
+    protocol = target.get("targetProtocol", "https")
+    port = target.get("targetPort", 443)
+    prefix = target.get("routePrefix", "")
+    url = f"{protocol}://{host}:{port}{prefix}/models"
+    label = str(target.get("label") or "")
+    return url, (label or url)
+
+
+def invalidate_live_models_cache(label: Optional[str] = None) -> None:
+    """Clear cached live models for a specific target label or all targets."""
+    if label is None:
+        _LIVE_MODELS_CACHE.clear()
+        _LIVE_MODEL_FREE_CACHE.clear()
+    else:
+        _LIVE_MODELS_CACHE.pop(label, None)
+        _LIVE_MODEL_FREE_CACHE.pop(label, None)
+
+
+def _parse_model_pricing_is_free(item: dict) -> Optional[bool]:
+    """Parse OpenRouter-style pricing object into is_free bool, or None if missing/invalid."""
+    if not isinstance(item, dict):
+        return None
+    pricing = item.get("pricing")
+    if not isinstance(pricing, dict):
+        return None
+    raw_prompt = pricing.get("prompt")
+    raw_completion = pricing.get("completion")
+    if raw_prompt is None or raw_completion is None:
+        return None
+    if isinstance(raw_prompt, bool) or isinstance(raw_completion, bool):
+        return None
+    try:
+        prompt = float(raw_prompt)
+        completion = float(raw_completion)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(prompt) and math.isfinite(completion)):
+        return None
+    return prompt == 0.0 and completion == 0.0
+
+
+def get_cached_live_model_free_map(target: dict) -> Optional[Dict[str, bool]]:
+    """Return a shallow copy of cached {model_id: is_free} if URL matches, else None."""
+    url, cache_key = _live_models_url_and_key(target)
+    if not url:
+        return None
+    entry = _LIVE_MODEL_FREE_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    _ts, cached_url, free_map = entry
+    if cached_url != url:
+        return None
+    return dict(free_map)
+
+
+def get_cached_live_models(target: dict) -> Optional[Tuple[List[str], bool]]:
+    """Return (cached_ids, is_fresh) if present for target's current URL, else None."""
+    url, cache_key = _live_models_url_and_key(target)
+    if not url:
+        return None
+    entry = _LIVE_MODELS_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    ts, cached_url, cached_ids = entry
+    if cached_url != url:
+        return None
+    is_fresh = (time.monotonic() - ts) < _LIVE_MODELS_CACHE_TTL
+    return list(cached_ids), is_fresh
 
 # 人类可读名修正表
 _WORD_FIXES = {
@@ -342,17 +437,28 @@ async def _fetch_downstream_models() -> List[dict]:
     if _DOWNSTREAM_MODELS_CACHE and (now - _DOWNSTREAM_MODELS_CACHE_TIME) < _MODELS_CACHE_TTL:
         return _DOWNSTREAM_MODELS_CACHE
 
-    downstream = []
-    try:
-        if _has_enabled_target_with_handler("copilot"):
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0), trust_env=False) as client:
-                resp = await client.get(
-                    f"{_copilot_api_base()}/models",
-                    headers={
-                        "Authorization": f"Bearer {COPILOT_GHE_TOKEN}",
-                        "Copilot-Integration-Id": _copilot_integration_id(),
-                    },
-                )
+    lock = _get_loop_lock(_DOWNSTREAM_MODELS_LOCKS, "downstream")
+    async with lock:
+        now = time.time()
+        if _DOWNSTREAM_MODELS_CACHE and (now - _DOWNSTREAM_MODELS_CACHE_TIME) < _MODELS_CACHE_TTL:
+            return _DOWNSTREAM_MODELS_CACHE
+
+        downstream = []
+        try:
+            if _has_enabled_target_with_handler("copilot"):
+                get_client = getattr(_srv, "get_http_client", None)
+                url = f"{_copilot_api_base()}/models"
+                headers = {
+                    "Authorization": f"Bearer {COPILOT_GHE_TOKEN}",
+                    "Copilot-Integration-Id": _copilot_integration_id(),
+                }
+                req_timeout = httpx.Timeout(10.0, connect=3.0)
+                if get_client is not None:
+                    client = await get_client()
+                    resp = await client.get(url, headers=headers, timeout=req_timeout)
+                else:
+                    async with httpx.AsyncClient(timeout=req_timeout, trust_env=False) as client:
+                        resp = await client.get(url, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json()
                     for m in data.get("data", []):
@@ -381,21 +487,22 @@ async def _fetch_downstream_models() -> List[dict]:
                             "tokenizer": caps.get("tokenizer"),
                             "preview": m.get("preview", False),
                         })
-        # 有意的 feature reduction：旧代码在全局 provider 配置为 "openai" 时拉
-        # OPENAI_BASE_URL/models 作下游预览。多 target 架构下不存在"那个 openai 上游"
-        # —— 每个 passthrough target 各有自己的 host/key，单一全局 OPENAI_* 已无意义。
-        # 逐 target 的模型预览由 _fetch_live_models(target) 承担（编辑弹框用）。
+            # 有意的 feature reduction：旧代码在全局 provider 配置为 "openai" 时拉
+            # OPENAI_BASE_URL/models 作下游预览。多 target 架构下不存在"那个 openai 上游"
+            # —— 每个 passthrough target 各有自己的 host/key，单一全局 OPENAI_* 已无意义。
+            # 逐 target 的模型预览由 _fetch_live_models(target) 承担（编辑弹框用）。
 
-        if downstream:
-            logger.debug(f"Fetched {len(downstream)} downstream models from copilot")
-            _DOWNSTREAM_MODELS_CACHE = downstream
-            _DOWNSTREAM_MODELS_CACHE_TIME = now
-    except Exception as e:
-        logger.warning(f"Failed to fetch downstream models: {e}")
+            if downstream:
+                logger.debug(f"Fetched {len(downstream)} downstream models from copilot")
+                _DOWNSTREAM_MODELS_CACHE = downstream
+                _DOWNSTREAM_MODELS_CACHE_TIME = time.time()
+                return downstream
+        except Exception as e:
+            logger.warning(f"Failed to fetch downstream models: {e}")
+
         if _DOWNSTREAM_MODELS_CACHE:
             return _DOWNSTREAM_MODELS_CACHE  # 用过期缓存兜底
-
-    return downstream
+        return downstream
 
 
 def _build_models_list(include_aliases: bool = True) -> List[dict]:
@@ -465,56 +572,84 @@ def _build_models_list(include_aliases: bool = True) -> List[dict]:
     return models
 
 
-async def _fetch_live_models(target: dict):
+async def _fetch_live_models(target: dict, *, force_refresh: bool = False):
     """从下游网关拉取真实模型列表（OpenAI 格式，data[].id）。
 
     编辑弹框用：与 copilot 一致，展示下游真实可用模型。
-    返回模型 id 列表；拉取失败（无 key/超时/非 200）返回 None，调用方降级。
-    gemini-native handler：走 Google 原生 /v1beta/models，解析 models[].name。
+    带 TTL 缓存（300s）、单飞锁、shared HTTP client（connect=3s, read=6s）
+    及 stale-while-revalidate 兜底；拉取失败且无可用缓存时返回 None。
     """
-    from server import _GEMINI_NATIVE_BASE, logger
-    host = target.get("targetHost") or ""
-    if not host:
+    from server import logger
+    url, cache_key = _live_models_url_and_key(target)
+    if not url:
         return None
-    protocol = target.get("targetProtocol", "https")
-    port = target.get("targetPort", 443)
-    prefix = target.get("routePrefix", "")
-    url = f"{protocol}://{host}:{port}{prefix}/models"
-    headers = {}
-    secret = _srv._cfg.resolve_secret(target, _srv._SECRETS)
-    if secret:
-        headers["Authorization"] = f"Bearer {secret}"
-    for k, v in (target.get("extraHeaders") or {}).items():
-        headers[k] = v
-    is_gemini_native = target.get("handler") == "gemini-native"
-    if is_gemini_native:
-        headers.pop("Authorization", None)
+
+    if not force_refresh:
+        entry = _LIVE_MODELS_CACHE.get(cache_key)
+        if entry is not None:
+            ts, cached_url, cached_ids = entry
+            if cached_url == url and (time.monotonic() - ts) < _LIVE_MODELS_CACHE_TTL:
+                return list(cached_ids)
+
+    lock = _get_loop_lock(_LIVE_MODELS_LOCKS, cache_key)
+    async with lock:
+        if not force_refresh:
+            entry = _LIVE_MODELS_CACHE.get(cache_key)
+            if entry is not None:
+                ts, cached_url, cached_ids = entry
+                if cached_url == url and (time.monotonic() - ts) < _LIVE_MODELS_CACHE_TTL:
+                    return list(cached_ids)
+
+        stale_entry = _LIVE_MODELS_CACHE.get(cache_key)
+        stale_ids = (
+            list(stale_entry[2])
+            if stale_entry is not None and stale_entry[1] == url
+            else None
+        )
+
+        headers = {}
+        secret = _srv._cfg.resolve_secret(target, _srv._SECRETS)
         if secret:
-            headers["x-goog-api-key"] = secret
-        url = f"{_GEMINI_NATIVE_BASE}/models"
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0), trust_env=False) as c:
-            resp = await c.get(url, headers=headers)
+            headers["Authorization"] = f"Bearer {secret}"
+        for k, v in (target.get("extraHeaders") or {}).items():
+            headers[k] = v
+
+        req_timeout = httpx.Timeout(6.0, connect=3.0)
+        try:
+            get_client = getattr(_srv, "get_http_client", None)
+            if get_client is not None:
+                client = await get_client()
+                resp = await client.get(url, headers=headers, timeout=req_timeout)
+            else:
+                async with httpx.AsyncClient(timeout=req_timeout, trust_env=False) as c:
+                    resp = await c.get(url, headers=headers)
             if resp.status_code != 200:
-                return None
+                return stale_ids
             data = resp.json()
             ids = []
-            if is_gemini_native:
-                for m in (data.get("models", []) or []):
-                    nm = m.get("name", "") if isinstance(m, dict) else ""
-                    if nm.startswith("models/"):
-                        ids.append(nm[len("models/"):])
+            free_map: Dict[str, bool] = {}
+            items = data.get("data", []) if isinstance(data, dict) else []
+            for m in items:
+                if isinstance(m, dict) and m.get("id"):
+                    mid = m["id"]
+                    ids.append(mid)
+                    parsed_free = _parse_model_pricing_is_free(m)
+                    if parsed_free is not None:
+                        free_map[mid] = parsed_free
+                elif isinstance(m, str):
+                    ids.append(m)
+            if not ids:
+                return stale_ids
+            now_ts = time.monotonic()
+            _LIVE_MODELS_CACHE[cache_key] = (now_ts, url, list(ids))
+            if free_map:
+                _LIVE_MODEL_FREE_CACHE[cache_key] = (now_ts, url, free_map)
             else:
-                items = data.get("data", []) if isinstance(data, dict) else []
-                for m in items:
-                    if isinstance(m, dict) and m.get("id"):
-                        ids.append(m["id"])
-                    elif isinstance(m, str):
-                        ids.append(m)
-            return ids or None
-    except Exception as e:
-        logger.debug(f"_fetch_live_models {url} failed: {e}")
-        return None
+                _LIVE_MODEL_FREE_CACHE.pop(cache_key, None)
+            return ids
+        except Exception as e:
+            logger.debug(f"_fetch_live_models {url} failed: {e}")
+            return stale_ids
 
 
 def _derive_models_source(target: dict) -> str:

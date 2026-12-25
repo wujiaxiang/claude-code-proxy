@@ -411,6 +411,86 @@ def test_l_get_trend_returns_and_merges_error_types():
             f"无 error_types 的旧数据应返回 {{}}，实际 {trend_old[d1]['error_types']}"
 
 
+# ─── (m) __target__ 伪行不双计 + token / latency_sum_ms 往返 ───
+def test_m_target_pseudo_row_no_double_count_and_tokens_latency_roundtrip():
+    with _TempDb() as t:
+        usage_store.init_db()
+        d0, d1 = _day_offset(0), _day_offset(1)
+
+        # 1) 同 (date, label) 同时写入 __target__ 与真实模型行 → 不得双计
+        usage_store.upsert_day(
+            d0, "copilot", "__target__",
+            {"requests": 5, "translated429": 1},
+        )
+        usage_store.upsert_day(
+            d0, "copilot", "gpt-4o",
+            {"requests": 3, "ok": 2, "err": 1, "translated429": 1,
+             "prompt_tokens": 120, "completion_tokens": 45,
+             "error_types": {"429_rate_limit": 1}},
+        )
+        usage_store.upsert_day(
+            d0, "copilot", "claude-3",
+            {"requests": 2, "ok": 2, "prompt_tokens": 80, "completion_tokens": 30},
+        )
+        # 2) 同日另一个 label 只有 __target__（无真实模型行）→ 保留 __target__ 计数
+        usage_store.upsert_day(
+            d0, "nvidia", "__target__",
+            {"requests": 4, "translated429": 2},
+        )
+        # 3) 同日第三个 label 只有 __target__ + 0 请求的 _unknown 错误行 → 两者都保留
+        usage_store.upsert_day(d0, "openrouter", "__target__", {"requests": 1})
+        usage_store.upsert_day(
+            d0, "openrouter", "_unknown",
+            {"requests": 0, "error_types": {"connect_fail": 1}},
+        )
+
+        trend = usage_store.get_trend(7)
+        row = trend[d0]
+        assert row["requests"] == 10, f"requests 应为 (3+2)+4+1=10（不得双计 __target__），实际 {row['requests']}"
+        assert row["ok"] == 4, f"ok 应为 4，实际 {row['ok']}"
+        assert row["err"] == 1, f"err 应为 1，实际 {row['err']}"
+        assert row["translated429"] == 3, f"translated429 应为 1+2=3，实际 {row['translated429']}"
+        assert row["prompt_tokens"] == 200, f"prompt_tokens 应为 200，实际 {row['prompt_tokens']}"
+        assert row["completion_tokens"] == 75, f"completion_tokens 应为 75，实际 {row['completion_tokens']}"
+        assert row["error_types"] == {"429_rate_limit": 1, "connect_fail": 1}, \
+            f"error_types 应保留两路错误，实际 {row['error_types']}"
+
+        # 4) aggregator_daily latency_sum_ms / latency_count 往返 + 缺列迁移兼容
+        usage_store.upsert_aggregator_day(
+            d1, "agg:sonnet", "8082:claude",
+            {"requests": 2, "ok": 2, "latency_sum_ms": 420, "latency_count": 2},
+        )
+        usage_store.upsert_aggregator_day(
+            d1, "agg:sonnet", "8082:claude",
+            {"requests": 1, "ok": 1, "latency_sum_ms": 180, "latency_count": 1},
+        )
+        agt = usage_store.get_aggregator_trend(7)
+        assert agt[d1]["latency_sum_ms"] == 600, f"latency_sum_ms 应为 600，实际 {agt[d1]['latency_sum_ms']}"
+        assert agt[d1]["latency_count"] == 3, f"latency_count 应为 3，实际 {agt[d1]['latency_count']}"
+
+        # 模拟旧库缺少 latency 列时 init_db/upsert 仍可安全自动补列
+        conn = sqlite3.connect(t.db_path)
+        try:
+            conn.execute("DROP TABLE aggregator_daily")
+            conn.execute(
+                "CREATE TABLE aggregator_daily ("
+                "date TEXT NOT NULL, vm_id TEXT NOT NULL, member TEXT NOT NULL,"
+                "requests INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 0,"
+                "degraded INTEGER NOT NULL DEFAULT 0, err INTEGER NOT NULL DEFAULT 0,"
+                "error_types TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (date, vm_id, member))"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        assert usage_store.upsert_aggregator_day(
+            d0, "agg:opus", "8094:m",
+            {"requests": 1, "ok": 1, "latency_sum_ms": 250, "latency_count": 1},
+        ) is True
+        agt2 = usage_store.get_aggregator_trend(7)
+        assert agt2[d0]["latency_sum_ms"] == 250
+        assert agt2[d0]["latency_count"] == 1
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
