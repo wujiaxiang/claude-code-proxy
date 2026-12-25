@@ -81,8 +81,11 @@ def _fmt(dt) -> str | None:
     return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else None
 
 
+_DEFAULT_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+
+
 def _new_client() -> httpx.Client:
-    return httpx.Client(trust_env=False, timeout=20.0)
+    return httpx.Client(trust_env=False, timeout=_DEFAULT_TIMEOUT)
 
 
 def _call(method: str, path: str, token: str, body: dict | None = None,
@@ -97,27 +100,28 @@ def _call(method: str, path: str, token: str, body: dict | None = None,
     # 返回 403 {"code":10085,"msg":"请求不合法"}（实测：其他端点裸 Bearer 也能通，
     # 唯独额度类要 UA）。缺它会让 dashboard 额度区一直报错。
     errors: list[str] = []
-    for base in (bases or BASE_URLS):
-        try:
-            headers = {"Authorization": f"Bearer {token}",
-                       "User-Agent": "WorkBuddy"}
-            kwargs = {"params": params, "headers": headers}
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-                kwargs["json"] = body
-            resp = getattr(_new_client(), method.lower())(base + path, **kwargs)
+    with _new_client() as client:
+        for base in (bases or BASE_URLS):
             try:
-                data = resp.json()
-            except Exception:
-                data = {"raw": resp.text[:200]}
-            if resp.status_code in (401, 403, 404) or isinstance(data, dict) and data.get("code") in (401, 404, 12403):
-                # 该 base 不认此 token（如 www.codebuddy.ai 对 IOA token 直接 401）
-                errors.append(f"{base}{path} -> HTTP {resp.status_code}: {str(data)[:120]}")
+                headers = {"Authorization": f"Bearer {token}",
+                           "User-Agent": "WorkBuddy"}
+                kwargs = {"params": params, "headers": headers}
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                    kwargs["json"] = body
+                resp = getattr(client, method.lower())(base + path, **kwargs)
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = {"raw": resp.text[:200]}
+                if resp.status_code in (401, 403, 404) or isinstance(data, dict) and data.get("code") in (401, 404, 12403):
+                    # 该 base 不认此 token（如 www.codebuddy.ai 对 IOA token 直接 401）
+                    errors.append(f"{base}{path} -> HTTP {resp.status_code}: {str(data)[:120]}")
+                    continue
+                return base, data, resp.status_code
+            except Exception as e:  # 网络/DNS/超时等
+                errors.append(f"{base}{path} -> {type(e).__name__}: {str(e)[:120]}")
                 continue
-            return base, data, resp.status_code
-        except Exception as e:  # 网络/DNS/超时等
-            errors.append(f"{base}{path} -> {type(e).__name__}: {str(e)[:120]}")
-            continue
     # 汇总每个 base 的失败原因而不是只报最后一个：曾出现"最后一个 base 超时"把
     # 前面 base 的 403 code=10085（缺 UA 的真因）整个盖掉，排查时被误导成网络问题。
     raise RuntimeError(f"all endpoints failed for {path}: " + " | ".join(errors))

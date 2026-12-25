@@ -580,10 +580,10 @@ def test_repo_targets_file_valid():
     assert errors == [], f"targets.json 校验失败: {errors}"
     labels = {t["label"] for t in cfg["targets"]}
     for expected in ("copilot", "codebuddy", "trae-work",
-                     "openrouter", "nvidia", "gemini", "opencode-zen", "open-go"):
+                     "openrouter", "nvidia", "opencode-zen", "open-go"):
         assert expected in labels, f"缺少 target: {expected}"
     ports = {t["listenPort"] for t in cfg["targets"]}
-    for expected_port in (8082, 8084, 8086, 8090, 8091, 8092, 8093, 8094):
+    for expected_port in (8082, 8084, 8086, 8090, 8091, 8093, 8094):
         assert expected_port in ports, f"缺少端口: {expected_port}"
     # trae-work 预留：确认存在即可（enabled 状态为基线数据，不在此断言）
     tw = next(t for t in cfg["targets"] if t["label"] == "trae-work")

@@ -16,7 +16,7 @@ TARGETS_PATH = Path(__file__).parent / "targets.json"
 SECRETS_PATH = Path(__file__).parent / "secrets.json"
 
 VALID_CATEGORIES = ("crack", "free", "paid", "aggregate")
-VALID_HANDLERS = ("passthrough", "copilot", "gemini-native", "trae-work", "aggregator", "anthropic", "open-go")
+VALID_HANDLERS = ("passthrough", "copilot", "aggregator", "anthropic", "open-go", "systemone")
 
 _REQUIRED_FIELDS = ("label", "listenPort", "category", "handler", "targetHost")
 
@@ -190,9 +190,10 @@ def validate_targets(cfg: dict) -> list:
         disabled = t.get("enabled") is False
         if not disabled:
             for field in _REQUIRED_FIELDS:
-                # aggregator 与 anthropic 均无真实上游 host：
-                # aggregator 仅由 virtualModels 池定义；anthropic 是 8081 翻译入口自身
-                if field == "targetHost" and t.get("handler") in ("aggregator", "anthropic"):
+                # aggregator / anthropic / systemone 均无单一真实上游 host：
+                # aggregator 仅由 virtualModels 池定义；anthropic 是 8081 翻译入口自身；
+                # systemone（8099 决策聚合端口）按 decisionRoutes 路由到本地其它 target 端口
+                if field == "targetHost" and t.get("handler") in ("aggregator", "anthropic", "systemone"):
                     continue
                 if not t.get(field):
                     _err(errors, f"{base}.{field}", f"{base} 缺少必需字段: {field}")
@@ -206,6 +207,8 @@ def validate_targets(cfg: dict) -> list:
                 _err(errors, f"{base}.crackTool", f"crack {base} 缺少 crackTool")
             if t.get("handler") == "aggregator":
                 _validate_aggregator_target(t, label, base, errors)
+            if t.get("handler") == "systemone":
+                _validate_systemone_target(t, label, base, errors)
             _validate_messages_profile(t, base, errors)
         if label in labels:
             _err(errors, f"{base}.label", f"重复 label: '{label}'")
@@ -447,6 +450,32 @@ def _match_in_models_list(models: list, requested_model: str) -> Optional[dict]:
 
 
 
+
+
+def _validate_systemone_target(t: dict, label: str, base: str, errors: list) -> None:
+    """校验决策协议聚合 target：decisionRoutes（model → {port, systemone|decisions: 路径}）。"""
+    routes = t.get("decisionRoutes")
+    if not isinstance(routes, dict) or not routes:
+        _err(errors, f"{base}.decisionRoutes", f"systemone target '{label}' 缺少非空 decisionRoutes")
+        return
+    for mid, route in routes.items():
+        rbase = f"{base}.decisionRoutes.{mid}"
+        if not isinstance(route, dict):
+            _err(errors, rbase, f"systemone target '{label}' 模型 '{mid}' 路由必须为对象")
+            continue
+        port = route.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            _err(errors, f"{rbase}.port", f"systemone target '{label}' 模型 '{mid}' 缺少合法 port")
+        elif port == t.get("listenPort"):
+            _err(errors, f"{rbase}.port", f"systemone target '{label}' 模型 '{mid}' 不能路由到自身端口 {port}")
+        protocols = [p for p in ("systemone", "decisions") if route.get(p)]
+        if not protocols:
+            _err(errors, rbase,
+                 f"systemone target '{label}' 模型 '{mid}' 至少要配置 systemone 或 decisions 路径")
+        for proto in protocols:
+            if not isinstance(route.get(proto), str) or not route[proto].startswith("/"):
+                _err(errors, f"{rbase}.{proto}",
+                     f"systemone target '{label}' 模型 '{mid}' 的 {proto} 路径必须以 / 开头")
 
 
 def _validate_aggregator_target(t: dict, label: str, base: str, errors: list) -> None:
