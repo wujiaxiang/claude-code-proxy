@@ -78,6 +78,7 @@ Add to `~/.claude/settings.json` (any provider — only `targets.json` decides r
  | 8093 | opencode-zen | free | passthrough | OpenAI |
  | 8094 | open-go | paid | **open-go** | OpenAI→Responses（`muse-spark` 自动走 `/v1/responses`，借用 8082 翻译） |
  | 8095 | deepseek | free | passthrough | OpenAI（DeepSeek 直连，`stripV1`：上游无 `/v1` 前缀） |
+ | 8099 | decisions | aggregate | **systemone** | System One / OpenAI Decisions（决策模型聚合：按 model 路由到 8082/8093/8094 的决策模型） |
 
 - **配置驱动**：所有 target 由 `targets.json` 定义（端口/供应商/分类/handler/上游/模型映射），无需修改 server.py
 - **分类**：`crack`（破解 token）/ `free`（免费透传客户端 key）/ `paid`（收费透传）

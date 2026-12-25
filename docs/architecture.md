@@ -21,6 +21,7 @@
 | **8094** | open-go | paid | passthrough | OpenAI | 收费透传 |
 | **8095** | deepseek | free | passthrough | OpenAI | DeepSeek 直连透传（`stripV1:true`，上游 `api.deepseek.com` 无 `/v1` 前缀，客户端带 key） |
 | **8096** | nous | crack | passthrough | OpenAI | Nous Portal 直连（Hermes 免费 `:free` 模型，token 由 hermes 容器维护，代理定时同步，见 [nous.md](nous.md)） |
+| **8099** | decisions | aggregate | **systemone** | System One / OpenAI Decisions | 决策模型聚合（按 `model` 路由到本地决策模型端口，见下文「决策协议聚合端口」） |
 
 - **分类**：`crack`（破解获取 token，注入 secrets.json）/ `free`（免费，透传客户端 key）/ `paid`（收费，透传客户端 key）/ `aggregate`（聚合网关，不持凭据）
 - **isFree**：管理界面维护，标记供应商 key 是否免费（重试策略预留字段）
@@ -33,16 +34,62 @@
 |------|--------------|------|
 | crack 类（8082-8086） | `/v1` | **统一 `/v1`**，代理内部把 `/v1/*` 映射到下游（`routePrefix`） |
 | gemini-native（8092） | `/v1` | 客户端走 OpenAI 协议入口，内部转原生 Gemini API |
+| systemone（8099） | `/v1` | 决策模型专用：`POST /v1/systemone`（System One）或 `POST /v1/decisions`（OpenAI Decisions） |
 | free/paid 透传（8090-8094） | `routePrefix`（如 `/api/v1`） | 直接透传上游同路径 |
 
 示例：
 ```
 OpenAI 协议：base_url = http://192.168.2.128:8090/api/v1，api_key = 任意（free 类用真实 key）
 Anthropic 协议：base_url = http://192.168.2.128:8081，api_key = "dummy"
+System One：  base_url = http://192.168.2.128:8099/v1，api_key = 任意（决策模型，见下文）
 dashboard：      http://192.168.2.128:8079/dashboard
 ```
 
 > dashboard 卡片详情页的 `base_url` 属性直接展示可粘贴即用的地址（局域网 IP + 端口 + 后缀）。dashboard 独立挂在 8079，8081 的 `/dashboard`、`/api/*` 请求会反向代理到 8079。
+
+## 决策协议聚合端口（8099，handler=systemone）
+
+决策模型（模型列表里 `"type": "decision"`）**不生成文本**：它们评估 `state` 并回答带类型定义的问题（`noul` 是/否、`choice` 多选、`score` 评分），返回可直接消费的值与概率。这类模型散落在不同 target 端口、且上游协议路径不统一，8099 提供一个统一入口，按请求体里的 `model` 转发到对应本地端口：
+
+| 模型 | 上游端口 | 协议 | 本地转发路径 |
+|------|---------|------|-------------|
+| `microsoft-decision-1-1` | 8082（GHE） | System One | `/v1/systemone` |
+| `gpt-6-luna-decisions` | 8082（GHE） | OpenAI Decisions | `/v1/decisions` |
+| `jev-1.13-free` | 8093（opencode-zen） | System One | `/v1/systemone`（上游映射为 `/zen/v1/systemone`） |
+| `jev-1.14` / `gemini-decision-1` / `gpt-6-luna-decision` | 8094（open-go） | System One | `/v1/systemone`（上游映射为 `/zen/go/v1/systemone`） |
+
+- **端点**：`POST /v1/systemone`（`{model, state, questions}`）、`POST /v1/decisions`（OpenAI Decisions 格式）、`GET /v1/models`（只列决策模型，并标注各自支持的协议）。
+- **不做格式转换**：决策请求/响应体是上游私有契约（例如 GHE `gpt-6-luna-decisions` 只认 `/v1/decisions`，把 System One 体发过去会被上游判 400），8099 只负责挑对路径，body 原样透传。
+- **凭据不进聚合层**：8099 不持有 token，转发时剥掉客户端的 `authorization`/`x-api-key`，由被路由到的本地端口注入自己那份 secret（与 8080 聚合网关同一约定）。
+- **Dashboard**：卡片按端口升序、在「直连网关」组，模型表带「协议」列（System One / OpenAI Decisions）（`category=aggregate` 但 handler 不是 aggregator，故不并入 8080 手写卡片），展示 `base_url=…:8099/v1`、六模型**只读**清单（模型路由在 `decisionRoutes`，不给编辑按钮）与 decisionRoutes 路由表；不渲染 token 输入框（本端口不持凭据）。
+- **路由表**：`targets.json` 的 `decisionRoutes`，形如 `{"<model>": {"port": 8082, "systemone": "/v1/systemone"}}`；改配置热重载即生效，不新增 `models[]` 白名单约束（`models[]` 仅供 dashboard 展示）。
+- **两种请求体格式**（同语义不同拼法，按模型选）：
+  - System One：`{"model","state":"<文本>","questions":{"<id>":{"type":"noul|choice|score","instructions":"…","criteria":{…}}}}`，响应 `answers` 是 **以 id 为键的对象**。
+  - OpenAI Decisions（官方文档：`/v1/decisions`，模型 `gpt-6-luna`）：`{"model","input":"<文本或 messages[]>","questions":[…数组…]}`，响应 `answers` 是 **数组**（按 name 对齐，顺序与 questions 一致）。每项问题都是 `{"type","name","instructions"}`：
+    - `predicate` —— 是/否/条件概率（OpenAI 侧的「noul」，**不是** `choice` + 布尔值），返回 `probability`
+    - `choice` —— `choices:[{"value":"billing","description":"…"}]`（2–255 个，`value` 可为字符串或布尔），返回 `choice`/`probabilities`/`confidence`
+    - `score` —— `levels:[{"label":"Calm","description":"…"}]`（2–10 级），返回概率加权均值 `score`/`probabilities`/`confidence`
+    - 单请求 1–400 个问题；`instructions` 可为字符串或 `input_text`/`input_image` 内容块数组；另有 `input_json` 内容块、`prompt_cache_key`/`prompt_cache_options`/`safety_identifier` 可选字段；任一问可返回 `{"type":"refusal"}`。
+    - GHE 侧实测细节：`name` 必填；`choices` 仅认 `value`/`description`（多传 `label` 会 400 `unknown_parameter`）；`levels` 必须写成对象数组；响应里的 `model` 回显 `gpt-6-luna`（GHE 的调用名是 `gpt-6-luna-decisions`）。
+
+- **账户侧现状（2026-12-03 实测，6 个模型）**：GHE 两个（`microsoft-decision-1-1` System One、`gpt-6-luna-decisions` Decisions）+ OpenCode Go 三个（`jev-1.14` / `gemini-decision-1` / `gpt-6-luna-decision`）经 8099 全部 **200**；`jev-1.13-free` 仍不可用——它不在 Go 模型清单内（Go 端点回 400 `isn't included in OpenCode Go`），而免费档 key 回 `429 FreeUsageLimitError`（免费模型只能在 OpenCode 客户端内用）。Go 侧前需要在 console 的 Go 页把对应模型 Model access 打开，否则回 `403 Model access is disabled`；这类错误是账户/套餐态，不是协议或代理问题。
+
+```bash
+# System One（8082 GHE 的 microsoft-decision-1-1 / 8094 Go 的决策模型）
+curl http://<host>:8099/v1/systemone -H 'Content-Type: application/json' -d '{
+  "model":"microsoft-decision-1-1","state":"My order arrived damaged, I want a refund.",
+  "questions":{"refund":{"type":"noul","instructions":"Is this a refund request?"}}}'
+
+# OpenAI Decisions（8082 GHE 的 gpt-6-luna-decisions；predicate 就是是/否）
+curl http://<host>:8099/v1/decisions -H 'Content-Type: application/json' -d '{
+  "model":"gpt-6-luna-decisions","input":"My card was charged twice.",
+  "questions":[{"type":"predicate","name":"refund","instructions":"Is this a refund request?"},
+               {"type":"choice","name":"dept","instructions":"Which team should handle it?",
+                "choices":[{"value":"billing","description":"Payments and refunds"},
+                           {"value":"shipping","description":"Delivery and tracking"}]},
+               {"type":"score","name":"frustration","instructions":"How frustrated is the customer?",
+                "levels":[{"label":"Calm"},{"label":"Frustrated"},{"label":"Very angry"}]}]}'
+```
 
 ## targets.json schema
 

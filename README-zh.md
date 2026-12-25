@@ -22,6 +22,7 @@
 | 8093 | opencode-zen | free | passthrough | OpenAI |
 | 8094 | open-go | paid | passthrough | OpenAI |
 | 8095 | deepseek | free | passthrough | OpenAI（DeepSeek 直连，`stripV1`：上游无 `/v1` 前缀） |
+| 8099 | decisions | aggregate | **systemone** | System One / OpenAI Decisions（决策模型聚合：按 model 路由到 8082/8093/8094 的决策模型） |
 
 > 权威端口表（targets.json 驱动）见 [docs/architecture.md](docs/architecture.md)。
 
