@@ -11,10 +11,15 @@
 # 原 COPILOT_API_BASE / COPILOT_INTEGRATION_ID / COPILOT_{BIG,MEDIUM,SMALL}_MODEL
 # 已函数化（_copilot_api_base()/_copilot_integration_id()/_copilot_*_model()），
 # 每次调用从 copilot target 实时推导。
+import hashlib
 import json
 import time
 import uuid
 from typing import Dict, List, Optional
+
+from gateways.errors import classify_error
+from gateways.thinking import extract_openai_effort
+from gateways.usage import normalize_usage, to_openai_usage
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -28,9 +33,62 @@ from typing import Dict, List, Optional
 _RESPONSES_FINISH_REASON_MAP = {
     "completed": "stop",
     "incomplete": "length",
-    "failed": "content_filter",
+    "max_output_tokens": "length",
+    "content_filter": "content_filter",
     "cancelled": "stop",
 }
+
+
+class ResponsesUpstreamFailedError(RuntimeError):
+    """Raised when an upstream /responses payload reports status='failed' on HTTP 200."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int = 502,
+        error_type: str = "api_error",
+        error_code: str = "502_bad_gateway",
+        error: Optional[dict] = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.error_type = error_type
+        self.error_code = error_code
+        self.error = error or {
+            "message": message,
+            "type": error_type,
+            "code": error_code,
+            "param": None,
+        }
+
+
+def _classify_responses_failed(err: object) -> tuple[int, dict]:
+    """Classify a Responses API error payload into (http_status, openai_error_dict)."""
+    err_dict = err if isinstance(err, dict) else ({"message": str(err)} if err else {})
+    raw_msg = str(err_dict.get("message") or "").strip() or "upstream response failed"
+    body_for_classify = json.dumps(
+        {"error": err_dict if err_dict else {"message": raw_msg}},
+        ensure_ascii=False,
+    )
+    decision = classify_error(502, body_for_classify)
+    err_type = str(err_dict.get("type") or decision.error_type)
+    err_code = str(err_dict.get("code") or decision.error_code)
+    msg = decision.message or raw_msg
+    return decision.http_status, {
+        "message": msg,
+        "type": err_type,
+        "code": err_code,
+        "param": None,
+    }
+
+
+def copilot_responses_error_payload(resp: dict) -> Optional[dict]:
+    """Return an OpenAI error envelope when a Responses payload has status=='failed', else None."""
+    if not isinstance(resp, dict) or resp.get("status") != "failed":
+        return None
+    _, err_obj = _classify_responses_failed(resp.get("error"))
+    return {"error": err_obj}
 
 
 def _copilot_context_error(body_text: str) -> Optional[bytes]:
@@ -50,6 +108,51 @@ def _copilot_context_error(body_text: str) -> Optional[bytes]:
     error["type"] = "invalid_request_error"
     error["code"] = "context_length_exceeded"
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def _openai_content_to_responses(content, role: str):
+    """Convert OpenAI chat message content (str or list) to Responses API content."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return "" if content is None else json.dumps(content, ensure_ascii=False)
+    is_assistant = role == "assistant"
+    parts: list[dict] = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append({"type": "output_text" if is_assistant else "input_text", "text": part})
+            continue
+        if not isinstance(part, dict):
+            parts.append({"type": "output_text" if is_assistant else "input_text", "text": json.dumps(part, ensure_ascii=False)})
+            continue
+        ptype = part.get("type")
+        if ptype in ("input_text", "input_image", "output_text"):
+            parts.append(dict(part))
+        elif ptype == "text":
+            txt = part.get("text", "")
+            if not isinstance(txt, str):
+                txt = "" if txt is None else str(txt)
+            parts.append({"type": "output_text" if is_assistant else "input_text", "text": txt})
+        elif ptype == "image_url" and not is_assistant:
+            img = part.get("image_url")
+            detail = part.get("detail")
+            url_str = None
+            if isinstance(img, str):
+                url_str = img
+            elif isinstance(img, dict):
+                url_str = img.get("url")
+                if img.get("detail") is not None:
+                    detail = img.get("detail")
+            if isinstance(url_str, str) and url_str:
+                item: dict = {"type": "input_image", "image_url": url_str}
+                if detail:
+                    item["detail"] = detail
+                parts.append(item)
+            else:
+                parts.append({"type": "input_text", "text": json.dumps(part, ensure_ascii=False)})
+        else:
+            parts.append({"type": "output_text" if is_assistant else "input_text", "text": json.dumps(part, ensure_ascii=False)})
+    return parts
 
 
 def _copilot_chat_to_responses_body(body: dict) -> dict:
@@ -99,7 +202,7 @@ def _copilot_chat_to_responses_body(body: dict) -> dict:
                 input_msgs.append({
                     "type": "message",
                     "role": "assistant",
-                    "content": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
+                    "content": _openai_content_to_responses(content, "assistant"),
                 })
             # 每个 tool_call → 平铺 function_call item（Responses API 标准）
             for c in m["tool_calls"]:
@@ -115,7 +218,7 @@ def _copilot_chat_to_responses_body(body: dict) -> dict:
             am: dict = {
                 "type": "message",
                 "role": role,
-                "content": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
+                "content": _openai_content_to_responses(content, role),
             }
             if m.get("name"):
                 am["name"] = m["name"]
@@ -126,8 +229,12 @@ def _copilot_chat_to_responses_body(body: dict) -> dict:
         out["input"] = input_msgs
 
     # ── 输出上限 ──
-    mt = body.get("max_tokens") or body.get("max_completion_tokens")
+    mt = body.get("max_tokens")
+    if mt is None:
+        mt = body.get("max_completion_tokens")
     if mt is not None:
+        if isinstance(mt, int) and not isinstance(mt, bool) and mt < 16:
+            mt = 16
         out["max_output_tokens"] = mt
 
     if "stream" in body:
@@ -136,12 +243,23 @@ def _copilot_chat_to_responses_body(body: dict) -> dict:
     # 代理无状态转发：显式关闭上游对话存储（Responses API 默认 store=true）
     out["store"] = False
 
-    # ── 采样参数（字段名两边一致，直接透传）──
-    for k in ("temperature", "top_p", "stop", "user", "metadata",
-              "frequency_penalty", "presence_penalty", "top_logprobs",
-              "logprobs", "seed"):
-        if body.get(k) is not None:
-            out[k] = body[k]
+    # ── 采样参数（仅保留 Responses 支持字段；user 上限 64 字符）──
+    for k in ("temperature", "top_p", "user", "top_logprobs"):
+        v = body.get(k)
+        if v is not None:
+            if k == "user" and isinstance(v, str) and len(v) > 64:
+                v = hashlib.sha256(v.encode("utf-8")).hexdigest()
+            out[k] = v
+
+    meta = body.get("metadata")
+    if isinstance(meta, dict) and meta:
+        clean_meta: dict[str, str] = {}
+        for mk, mv in meta.items():
+            if len(clean_meta) >= 16:
+                break
+            clean_meta[str(mk)[:64]] = str(mv)[:512]
+        if clean_meta:
+            out["metadata"] = clean_meta
 
     # ── tools 扁平化：{type,function:{name,...}} → {type,name,description,parameters} ──
     if body.get("tools"):
@@ -167,29 +285,60 @@ def _copilot_chat_to_responses_body(body: dict) -> dict:
         else:
             out["tool_choice"] = tc
 
-    # ── reasoning_effort → reasoning.effort ──
-    if body.get("reasoning_effort") is not None:
-        out["reasoning"] = {"effort": body["reasoning_effort"]}
+    # ── parallel_tool_calls ──
+    if isinstance(body.get("parallel_tool_calls"), bool):
+        out["parallel_tool_calls"] = body["parallel_tool_calls"]
+
+    # ── reasoning_effort / reasoning.effort → reasoning ──
+    reasoning_in = body.get("reasoning")
+    effort = extract_openai_effort(body)
+    if isinstance(reasoning_in, dict) or effort is not None:
+        reasoning_out = dict(reasoning_in) if isinstance(reasoning_in, dict) else {}
+        if effort is not None:
+            reasoning_out["effort"] = effort
+        if reasoning_out:
+            out["reasoning"] = reasoning_out
+    if isinstance(out.get("reasoning"), dict) and out["reasoning"].get("effort") not in (None, "", "none"):
+        out.pop("temperature", None)
+        out.pop("top_p", None)
 
     # ── response_format → text.format ──
-    if body.get("response_format"):
+    if isinstance(body.get("response_format"), dict):
         rf = body["response_format"]
         ftype = rf.get("type", "text")
-        if ftype == "json_object":
+        if ftype == "text":
+            out["text"] = {"format": {"type": "text"}}
+        elif ftype == "json_object":
             out["text"] = {"format": {"type": "json_object"}}
         elif ftype == "json_schema":
             js = rf.get("json_schema", {}) or {}
-            out["text"] = {"format": {
+            fmt: dict = {
                 "type": "json_schema",
                 "name": js.get("name", "schema"),
                 "schema": js.get("schema", {}),
-            }}
+            }
+            if isinstance(js.get("strict"), bool):
+                fmt["strict"] = js["strict"]
+            if isinstance(js.get("description"), str):
+                fmt["description"] = js["description"]
+            out["text"] = {"format": fmt}
     return out
 
 
 def _copilot_responses_to_chat_body(resp: dict, model: str) -> dict:
     """OpenAI Responses API 响应体 → OpenAI chat.completions 响应体。"""
+    if isinstance(resp, dict) and resp.get("status") == "failed":
+        http_status, err_obj = _classify_responses_failed(resp.get("error"))
+        raise ResponsesUpstreamFailedError(
+            err_obj["message"],
+            http_status=http_status,
+            error_type=err_obj["type"],
+            error_code=err_obj["code"],
+            error=err_obj,
+        )
+
     content_parts: List[str] = []
+    reasoning_parts: List[str] = []
     tool_calls: List[dict] = []
     for item in resp.get("output", []) or []:
         t = item.get("type")
@@ -199,6 +348,13 @@ def _copilot_responses_to_chat_body(resp: dict, model: str) -> dict:
                     content_parts.append(part.get("text", ""))
                 elif part.get("type") == "refusal":
                     content_parts.append(part.get("refusal", ""))
+        elif t == "reasoning":
+            for part in item.get("summary", []) or []:
+                if isinstance(part, dict):
+                    if part.get("type") in (None, "summary_text", "text") and part.get("text"):
+                        reasoning_parts.append(part["text"])
+                elif isinstance(part, str) and part:
+                    reasoning_parts.append(part)
         elif t == "function_call":
             tool_calls.append({
                 "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:12]}",
@@ -211,6 +367,8 @@ def _copilot_responses_to_chat_body(resp: dict, model: str) -> dict:
 
     content = "".join(content_parts) or None
     message: dict = {"role": "assistant", "content": content}
+    if reasoning_parts:
+        message["reasoning_content"] = "\n".join(reasoning_parts)
     if tool_calls:
         message["tool_calls"] = tool_calls
 
@@ -218,10 +376,14 @@ def _copilot_responses_to_chat_body(resp: dict, model: str) -> dict:
     has_tool = any((item.get("type") == "function_call") for item in resp.get("output", []) or [])
     if has_tool and status == "completed":
         finish_reason = "tool_calls"
+    elif status == "incomplete":
+        details = resp.get("incomplete_details") or {}
+        reason = details.get("reason") if isinstance(details, dict) else None
+        finish_reason = _RESPONSES_FINISH_REASON_MAP.get(reason) or _RESPONSES_FINISH_REASON_MAP.get("incomplete", "length")
     else:
         finish_reason = _RESPONSES_FINISH_REASON_MAP.get(status, "stop")
-    u = resp.get("usage") or {}
-    return {
+    usage = to_openai_usage(normalize_usage(resp.get("usage"), source="openai_responses"))
+    out: dict = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
         "object": "chat.completion",
         "created": int(time.time()),
@@ -231,28 +393,19 @@ def _copilot_responses_to_chat_body(resp: dict, model: str) -> dict:
             "message": message,
             "finish_reason": finish_reason,
         }],
-        "usage": {
-            "prompt_tokens": u.get("input_tokens", 0),
-            "completion_tokens": u.get("output_tokens", 0),
-            "total_tokens": u.get("total_tokens", 0),
-        },
     }
+    if usage is not None:
+        out["usage"] = usage
+    return out
 
 
 class _ClientDisconnected(Exception):
     """客户端已断开（流式转发中 TCP 关闭），用于静默收尾。"""
 
 
-def _copilot_responses_usage_to_chat(usage: Optional[dict]) -> dict:
-    """Responses usage → chat usage（流式 completed 事件用）。
-
-    usage 允许为 None（上游 response 可能不带 usage 字段），函数体内已 `usage or {}` 兜底。
-    """
-    return {
-        "prompt_tokens": (usage or {}).get("input_tokens", 0),
-        "completion_tokens": (usage or {}).get("output_tokens", 0),
-        "total_tokens": (usage or {}).get("total_tokens", 0),
-    }
+def _copilot_responses_usage_to_chat(usage: Optional[dict]) -> Optional[dict]:
+    """Responses usage → chat usage（流式 completed 事件用；缺失或无效返回 None）。"""
+    return to_openai_usage(normalize_usage(usage, source="openai_responses"))
 
 
 def _copilot_stream_chunk(model: str, delta: dict, finish_reason=None, usage: Optional[dict] = None) -> dict:
@@ -269,7 +422,7 @@ def _copilot_stream_chunk(model: str, delta: dict, finish_reason=None, usage: Op
     return chunk
 
 
-async def _write_copilot_responses_stream(writer, resp, model: str, label: str) -> None:
+async def _write_copilot_responses_stream(writer, resp, model: str, label: str) -> bool:
     """上游 /responses SSE 事件流 → OpenAI chat.completions SSE，写回客户端。
 
     事件映射：
@@ -278,8 +431,8 @@ async def _write_copilot_responses_stream(writer, resp, model: str, label: str) 
       response.output_text.delta                → content chunk
       response.refusal.delta                    → content chunk（拒绝内容）
       response.function_call_arguments.delta    → tool_calls arguments chunk（index=output_index）
-      response.completed                        → usage chunk + [DONE]
-      response.failed                           → 记日志 + finish chunk + [DONE]（不发裸 error）
+      response.completed                        → usage chunk + [DONE]（返回 True）
+      response.failed                           → 记日志 + OpenAI error SSE 帧 + [DONE]（返回 False）
 
     定位依据：上游 function_call 的 item_id 是每次 delta 都不同的加密密文，
     不能用作 tool_call 归组 key；必须用稳定的 output_index（VS Code Copilot
@@ -290,6 +443,50 @@ async def _write_copilot_responses_stream(writer, resp, model: str, label: str) 
     started = False
     saw_tool_call = False
     seen_items: Dict[int, str] = {}   # output_index → call_id
+    call_to_index: Dict[str, int] = {}
+    item_to_index: Dict[str, int] = {}
+    emitted_arg_keys: set[tuple] = set()
+
+    def _resolve_oidx(ev_obj: dict, call_id: str = "", item_id: str = "") -> int:
+        oidx = ev_obj.get("output_index")
+        if oidx is not None:
+            return oidx
+        if call_id and call_id in call_to_index:
+            return call_to_index[call_id]
+        if item_id and item_id in item_to_index:
+            return item_to_index[item_id]
+        if call_id or item_id:
+            used = set(seen_items.keys()) | set(call_to_index.values()) | set(item_to_index.values())
+            return max(used, default=-1) + 1
+        return 0
+
+    def _arg_keys(ev_obj: dict, oidx: int, call_id: str = "", item_id: str = "") -> list[tuple]:
+        keys: list[tuple] = []
+        if (
+            ev_obj.get("output_index") is not None
+            or (call_id and call_id in call_to_index)
+            or (item_id and item_id in item_to_index)
+            or (not call_id and not item_id)
+        ):
+            keys.append(("idx", oidx))
+        cid = call_id or seen_items.get(oidx, "")
+        if cid:
+            keys.append(("call", cid))
+        if item_id:
+            keys.append(("item", item_id))
+        return keys
+
+    async def _send_error_and_finish(err: object) -> bool:
+        _, err_obj = _classify_responses_failed(err)
+        logger.warning(f"[{label}] responses failed: {err_obj['message'][:200]}")
+        err_frame = f"data: {json.dumps({'error': err_obj}, ensure_ascii=False)}\n\n".encode("utf-8")
+        try:
+            writer.write(err_frame)
+            writer.write(b"data: [DONE]\n\n")
+            await writer.drain()
+        except (RuntimeError, ConnectionResetError, BrokenPipeError):
+            raise _ClientDisconnected()
+        return False
 
     async def _send(chunk: dict):
         try:
@@ -322,9 +519,15 @@ async def _write_copilot_responses_stream(writer, resp, model: str, label: str) 
                 item = ev.get("item", {}) or {}
                 if item.get("type") == "function_call":
                     saw_tool_call = True
-                    oidx = ev.get("output_index", 0)
+                    call_id = item.get("call_id") or ""
+                    item_id = item.get("id") or ""
+                    oidx = _resolve_oidx(ev, call_id, item_id)
                     if oidx not in seen_items:
-                        seen_items[oidx] = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:12]}"
+                        seen_items[oidx] = call_id or item_id or f"call_{uuid.uuid4().hex[:12]}"
+                    if call_id:
+                        call_to_index[call_id] = oidx
+                    if item_id:
+                        item_to_index[item_id] = oidx
                     await _send(_copilot_stream_chunk(model, {
                         "tool_calls": [{
                             "index": oidx,
@@ -333,6 +536,11 @@ async def _write_copilot_responses_stream(writer, resp, model: str, label: str) 
                             "function": {"name": item.get("name", ""), "arguments": ""},
                         }],
                     }))
+
+            elif etype == "response.reasoning_summary_text.delta":
+                d = ev.get("delta")
+                if d:
+                    await _send(_copilot_stream_chunk(model, {"reasoning_content": d}))
 
             elif etype == "response.output_text.delta":
                 d = ev.get("delta")
@@ -348,34 +556,114 @@ async def _write_copilot_responses_stream(writer, resp, model: str, label: str) 
                 d = ev.get("delta")
                 if d:
                     saw_tool_call = True
-                    oidx = ev.get("output_index", 0)
-                    if oidx not in seen_items:
-                        seen_items[oidx] = ev.get("call_id") or f"call_{uuid.uuid4().hex[:12]}"
-                    await _send(_copilot_stream_chunk(model, {
-                        "tool_calls": [{"index": oidx, "function": {"arguments": d}}],
-                    }))
+                    call_id = ev.get("call_id") or ""
+                    item_id = ev.get("item_id") or ""
+                    oidx = _resolve_oidx(ev, call_id, item_id)
+                    first_for_idx = oidx not in seen_items
+                    if first_for_idx:
+                        seen_items[oidx] = call_id or item_id or f"call_{uuid.uuid4().hex[:12]}"
+                    if call_id:
+                        call_to_index[call_id] = oidx
+                    if item_id:
+                        item_to_index[item_id] = oidx
+                    emitted_arg_keys.update(_arg_keys(ev, oidx, call_id, item_id))
+                    if first_for_idx:
+                        tc = {
+                            "index": oidx,
+                            "id": seen_items[oidx],
+                            "type": "function",
+                            "function": {"name": ev.get("name", ""), "arguments": d},
+                        }
+                    else:
+                        tc = {"index": oidx, "function": {"arguments": d}}
+                    await _send(_copilot_stream_chunk(model, {"tool_calls": [tc]}))
 
-            elif etype == "response.completed":
+            elif etype == "response.function_call_arguments.done":
+                args = ev.get("arguments")
+                if args:
+                    saw_tool_call = True
+                    call_id = ev.get("call_id") or ""
+                    item_id = ev.get("item_id") or ""
+                    oidx = _resolve_oidx(ev, call_id, item_id)
+                    if call_id:
+                        call_to_index[call_id] = oidx
+                    if item_id:
+                        item_to_index[item_id] = oidx
+                    keys = _arg_keys(ev, oidx, call_id, item_id)
+                    if not any(k in emitted_arg_keys for k in keys):
+                        emitted_arg_keys.update(keys)
+                        if oidx not in seen_items:
+                            seen_items[oidx] = call_id or item_id or f"call_{uuid.uuid4().hex[:12]}"
+                            tc = {
+                                "index": oidx,
+                                "id": seen_items[oidx],
+                                "type": "function",
+                                "function": {"name": ev.get("name", ""), "arguments": args},
+                            }
+                        else:
+                            tc = {"index": oidx, "function": {"arguments": args}}
+                        await _send(_copilot_stream_chunk(model, {"tool_calls": [tc]}))
+
+            elif etype == "response.output_item.done":
+                item = ev.get("item", {}) or {}
+                if item.get("type") == "function_call":
+                    saw_tool_call = True
+                    call_id = item.get("call_id") or ""
+                    item_id = item.get("id") or ""
+                    oidx = _resolve_oidx(ev, call_id, item_id)
+                    if call_id:
+                        call_to_index[call_id] = oidx
+                    if item_id:
+                        item_to_index[item_id] = oidx
+                    args = item.get("arguments") or ""
+                    keys = _arg_keys(ev, oidx, call_id, item_id)
+                    already_emitted = any(k in emitted_arg_keys for k in keys)
+                    if oidx not in seen_items:
+                        seen_items[oidx] = call_id or item_id or f"call_{uuid.uuid4().hex[:12]}"
+                        if args:
+                            emitted_arg_keys.update(keys)
+                        await _send(_copilot_stream_chunk(model, {
+                            "tool_calls": [{
+                                "index": oidx,
+                                "id": seen_items[oidx],
+                                "type": "function",
+                                "function": {"name": item.get("name", ""), "arguments": args},
+                            }],
+                        }))
+                    elif args and not already_emitted:
+                        emitted_arg_keys.update(keys)
+                        await _send(_copilot_stream_chunk(model, {
+                            "tool_calls": [{"index": oidx, "function": {"arguments": args}}],
+                        }))
+
+            elif etype in ("response.completed", "response.incomplete", "response.cancelled"):
                 r = ev.get("response", {}) or {}
-                status = r.get("status", "completed")
+                default_status = etype.split(".", 1)[1]
+                status = r.get("status") or default_status
                 if saw_tool_call and status == "completed":
                     finish = "tool_calls"
+                elif etype == "response.incomplete" or status == "incomplete":
+                    details = r.get("incomplete_details") or {}
+                    reason = details.get("reason") if isinstance(details, dict) else None
+                    finish = _RESPONSES_FINISH_REASON_MAP.get(reason) or _RESPONSES_FINISH_REASON_MAP.get(status, "length")
                 else:
                     finish = _RESPONSES_FINISH_REASON_MAP.get(status, "stop")
-                usage = _copilot_responses_usage_to_chat(r.get("usage") or {})
+                usage = _copilot_responses_usage_to_chat(r.get("usage"))
                 await _send(_copilot_stream_chunk(model, {}, finish_reason=finish, usage=usage))
                 writer.write(b"data: [DONE]\n\n")
                 await writer.drain()
-                return
+                return True
 
             elif etype == "response.failed":
                 r = ev.get("response", {}) or {}
-                err = (r.get("error") or ev.get("error")) or {"message": "upstream response failed"}
-                logger.warning(f"[{label}] responses failed: {json.dumps(err, ensure_ascii=False)[:300]}")
-                await _send(_copilot_stream_chunk(model, {}, finish_reason=("tool_calls" if saw_tool_call else "stop")))
-                writer.write(b"data: [DONE]\n\n")
-                await writer.drain()
-                return
+                err = r.get("error") or ev.get("error")
+                return await _send_error_and_finish(err)
+
+            elif etype == "error":
+                err = ev.get("error")
+                if not err:
+                    err = {k: ev[k] for k in ("message", "code", "param") if ev.get(k) is not None}
+                return await _send_error_and_finish(err)
 
         # 流未正常结束（无 completed/failed）→ 补 finish + [DONE]
         if not started:
@@ -383,17 +671,19 @@ async def _write_copilot_responses_stream(writer, resp, model: str, label: str) 
         await _send(_copilot_stream_chunk(model, {}, finish_reason=("tool_calls" if saw_tool_call else "stop")))
         writer.write(b"data: [DONE]\n\n")
         await writer.drain()
+        return True
     except _ClientDisconnected:
         # 客户端已断开（HTTP 200 头已发出），静默收尾，不写 503
         logger.debug(f"[{label}] responses stream: client disconnected")
-    except Exception:
-        logger.warning(f"[{label}] responses stream conversion failed")
+        return False
+    except Exception as exc:
+        logger.warning(f"[{label}] responses stream conversion failed: {exc}")
         try:
             writer.write(b"data: [DONE]\n\n")
             await writer.drain()
         except Exception:
             pass
-        raise
+        return False
 
 
 def _copilot_model_name(anthropic_model: str) -> str:

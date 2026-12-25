@@ -462,12 +462,53 @@ def test_non_allowlisted_field_is_dropped():
 
 
 def test_allowed_fields_constant_shape():
-    """常量必须恰好 = 原白名单 ∪ {thinking}，不得增删其它字段。"""
+    """常量必须恰好 = 原白名单 ∪ {thinking, output_config, cache_control}，不得增删其它字段。"""
     original = {
         "model", "max_tokens", "messages", "system", "temperature", "top_p",
         "top_k", "stop_sequences", "stream", "tools", "tool_choice", "metadata",
     }
-    assert _MESSAGES_ALLOWED_FIELDS == original | {"thinking"}
+    assert _MESSAGES_ALLOWED_FIELDS == original | {"thinking", "output_config", "cache_control"}
+
+
+def test_output_config_survives_when_allowed_and_strips_only_effort_when_disabled():
+    """output_config 在 supportsThinking=false 时仅剥离 effort、保留 format，全空时才省略 output_config。"""
+    body = {
+        "model": "claude-opus-4-6",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "high"},
+        "thinking": {"type": "adaptive"},
+        "cache_control": {"type": "ephemeral"},
+        "unknown_extra": 1,
+    }
+    out_default = filter_messages_request(body)
+    assert out_default.get("output_config") == {"effort": "high"}
+    assert out_default.get("thinking") == {"type": "adaptive"}
+    assert out_default.get("cache_control") == {"type": "ephemeral"}
+    assert "unknown_extra" not in out_default
+
+    out_enabled = filter_messages_request(body, profile={"supportsThinking": True})
+    assert out_enabled.get("output_config") == {"effort": "high"}
+
+    out_disabled = filter_messages_request(body, profile={"supportsThinking": False})
+    assert "output_config" not in out_disabled, "output_config 仅含 effort 且 supportsThinking=false 时应省略"
+    assert "thinking" not in out_disabled, "supportsThinking=false 时 thinking 必须被剥离"
+    assert out_disabled.get("cache_control") == {"type": "ephemeral"}
+    assert "messages" in out_disabled
+
+    out_str_false = filter_messages_request(body, profile={"supportsThinking": "false"})
+    assert "output_config" not in out_str_false
+
+    # output_config 同时含 effort 与 format → supportsThinking=false 时只剥离 effort，保留 format，不改原 dict
+    body_with_format = {
+        "model": "claude-opus-4-6",
+        "output_config": {"effort": "high", "format": {"type": "json_schema", "schema": {"type": "object"}}},
+        "thinking": {"type": "adaptive"},
+    }
+    out_fmt = filter_messages_request(body_with_format, profile={"supportsThinking": False})
+    assert out_fmt.get("output_config") == {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+    assert "effort" in body_with_format["output_config"], "不得就地修改调用方 body['output_config']"
+    assert "thinking" not in out_fmt
 
 
 # ============================================================
@@ -821,7 +862,7 @@ def test_unrouted_model_returns_404():
 
 
 def test_nonstream_upstream_429_mapped_to_rate_limit():
-    """§9-2 非流式侧：上游 429 + ResourceExhausted → 标准化 429 + rate_limit_error + Retry-After。"""
+    """§9-2 非流式侧：上游 429 + ResourceExhausted → 标准化 429 + Anthropic 信封 + Retry-After。"""
     body = b'{"error":{"message":"ResourceExhausted: quota exceeded"}}'
     resp = FakeResponse(429, body=body)
     status, hdrs, raw, calls, _ = run_case(
@@ -829,13 +870,17 @@ def test_nonstream_upstream_429_mapped_to_rate_limit():
     )
     assert status == 429, f"期望 429，实到 {status}"
     parsed = json.loads(raw)
+    assert parsed.get("type") == "error", parsed
     assert parsed.get("error", {}).get("type") == "rate_limit_error", parsed
-    assert parsed.get("error", {}).get("original_status") == 429, parsed
+    assert parsed.get("error", {}).get("message") == "ResourceExhausted: quota exceeded", parsed
+    assert "original_status" not in parsed.get("error", {}), parsed
+    assert hdrs.get("x-proxy-error-class") == "429_rate_limit", hdrs
+    assert hdrs.get("x-request-id"), hdrs
     assert hdrs.get("retry-after") is not None, f"非流式也应带 Retry-After: {hdrs}"
 
 
 def test_nonstream_upstream_authentication_error_mapped_to_401():
-    """§9-2 非流式侧（更广枚举）：上游 401 + authentication_error → 标准化 401。"""
+    """§9-2 非流式侧（更广枚举）：上游 401 + authentication_error → 标准化 401（无 Retry-After）。"""
     body = b'{"error":{"type":"authentication_error","message":"invalid api key"}}'
     resp = FakeResponse(401, body=body)
     status, hdrs, raw, calls, _ = run_case(
@@ -843,8 +888,11 @@ def test_nonstream_upstream_authentication_error_mapped_to_401():
     )
     assert status == 401, f"authentication_error 应标准化为 401，实到 {status}"
     parsed = json.loads(raw)
+    assert parsed.get("type") == "error", parsed
     assert parsed.get("error", {}).get("type") == "authentication_error", parsed
-    assert hdrs.get("retry-after") is not None, f"应带 Retry-After: {hdrs}"
+    assert parsed.get("error", {}).get("message") == "invalid api key", parsed
+    assert hdrs.get("x-proxy-error-class") == "401_auth", hdrs
+    assert hdrs.get("retry-after") is None, f"401 不应带 Retry-After: {hdrs}"
 
 
 def test_stream_upstream_authentication_error_frame_mapped_to_401():
@@ -1081,6 +1129,109 @@ def test_open_go_target_still_bridges_responses_without_explicit_responses_model
     sent = captured[0]
     assert sent["request_line"].endswith(" /zen/go/v1/responses HTTP/1.1"), \
         f"open-go 前缀兜底应仍生效，实到 {sent['request_line']!r}"
+
+
+# ============================================================
+# T10 —— Wave 3 统一错误信封、X-Request-Id 与流式 peek
+# ============================================================
+
+def test_unrouted_model_returns_anthropic_404_envelope_and_request_id():
+    """未映射模型返回 404 Anthropic 原生信封 + X-Request-Id（不再包成 Error: 404）。"""
+    resp = FakeResponse(200, body=b"{}")
+    status, hdrs, raw, calls, _ = run_case(
+        [resp], _req("missing-model"), headers={"X-Request-Id": "rid-404-test"}
+    )
+    assert status == 404
+    assert calls == []
+    assert hdrs.get("x-request-id") == "rid-404-test"
+    assert hdrs.get("x-proxy-origin") == "anthropic:8081"
+    parsed = json.loads(raw)
+    assert parsed["type"] == "error"
+    assert parsed["error"]["type"] == "not_found_error"
+    assert not parsed["error"]["message"].startswith("Error:")
+
+
+def test_connect_error_502_and_read_timeout_504_on_8081():
+    """8081 ConnectError → 502，ReadTimeout → 504，均为 Anthropic 信封并带 X-Request-Id。"""
+    import httpx as _httpx
+
+    with patch.object(_srv, "_UPSTREAM_RETRY_BACKOFF_BASE", 0):
+        st_conn, hdr_conn, raw_conn, _, _ = run_case(
+            [_httpx.ConnectError("refused")],
+            _req("msg-stream-test"),
+            models_cfg=_MODELS_CFG_STREAM,
+            headers={"X-Correlation-Id": "corr-502"},
+        )
+    assert st_conn == 502, st_conn
+    assert hdr_conn.get("x-request-id") == "corr-502"
+    assert json.loads(raw_conn)["error"]["type"] == "api_error"
+
+    st_to, hdr_to, raw_to, _, _ = run_case(
+        [_httpx.ReadTimeout("timed out")],
+        _req("msg-stream-test"),
+        models_cfg=_MODELS_CFG_STREAM,
+        headers={"X-Request-Id": "rid-504"},
+    )
+    assert st_to == 504, st_to
+    assert hdr_to.get("x-request-id") == "rid-504"
+    assert json.loads(raw_to)["error"]["type"] == "timeout_error"
+
+
+def test_validation_error_422_no_body_echo_and_catch_all_anthropic_envelope():
+    """422 校验错误不回显客户端请求体，catch_all 404 返回 Anthropic 错误信封。"""
+    from messages_test_helpers import _asgi_post
+
+    status_422, hdr_422, raw_422 = asyncio.run(
+        _asgi_post("/v1/messages", {"bad": "secret-payload"}, headers={"X-Request-Id": "rid-422"})
+    )
+    assert status_422 == 422
+    assert hdr_422.get("x-request-id") == "rid-422"
+    parsed_422 = json.loads(raw_422)
+    assert parsed_422["type"] == "error"
+    assert parsed_422["error"]["type"] == "invalid_request_error"
+    assert "body" not in parsed_422
+    assert "secret-payload" not in raw_422.decode("utf-8", "replace")
+
+    status_404, hdr_404, raw_404 = asyncio.run(
+        _asgi_post("/no/such/endpoint", {}, headers={"X-Request-Id": "rid-catchall"})
+    )
+    assert status_404 == 404
+    assert hdr_404.get("x-request-id") == "rid-catchall"
+    parsed_404 = json.loads(raw_404)
+    assert parsed_404["type"] == "error"
+    assert parsed_404["error"]["type"] == "not_found_error"
+
+
+def test_passthrough_stream_peeks_only_until_first_content_delta():
+    """passthrough SSE 流只窥视到首个 content_block_delta，不把整条流缓冲进内存。"""
+    events_seen_during_peek = []
+
+    class _LazyStreamResp(FakeResponse):
+        def __init__(self):
+            super().__init__(200, chunks=[])
+
+        async def aiter_bytes(self):
+            yield b'event: message_start\ndata: {"type":"message_start"}\n\n'
+            yield b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            yield b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}}\n\n'
+            events_seen_during_peek.append("after_first_delta")
+            yield b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"second"}}\n\n'
+            yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+    resp = _LazyStreamResp()
+    status, hdrs, events, calls, _ = run_case_events(
+        [resp],
+        _req("msg-stream-test", stream=True),
+        models_cfg=_MODELS_CFG_STREAM,
+        headers={"X-Request-Id": "rid-peek"},
+    )
+    assert status == 200
+    assert hdrs.get("x-request-id") == "rid-peek"
+    assert len(events) >= 3, f"应分块渐进输出而非整段单次返回，实际 events={len(events)}"
+    assert resp.closed is True
+    raw_text = b"".join(events).decode("utf-8")
+    assert "first" in raw_text and "second" in raw_text
+    assert events_seen_during_peek == ["after_first_delta"]
 
 
 

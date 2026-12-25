@@ -104,17 +104,23 @@ def test_branch_a_stream_response_closed():
 def test_branch_a_non_stream_upstream_502():
     """
     分支 A 非流式：上游返回 502 且 body 是合法 JSON
-    → 当前行为是原样回传上游 JSON + 上游状态码（不包装成 proxy_error）。
+    → 8081 Anthropic native error envelope + X-Proxy-Original-Status header migration.
+    Assert status 502, Anthropic envelope {"type": "error", "error": {"type": ..., "message": ...}},
+    and X-Request-Id header present.
     """
     up = {"error": {"message": "bad gateway from upstream"}}
     resp = FakeResponse(502, body=json.dumps(up).encode())
 
-    status, _, raw, calls, _ = run_case(
+    status, hdrs, raw, calls, _ = run_case(
         [resp], _req("lock-test-model"), models_cfg=_MODELS_CFG_FIXTURE
     )
 
     assert status == 502, f"期望 502，实到 {status}"
-    assert json.loads(raw) == up, f"期望原样回传上游 body，实到 {raw!r}"
+    data = json.loads(raw)
+    assert data["type"] == "error", data
+    assert data["error"]["type"] == "api_error", data
+    assert "bad gateway from upstream" in data["error"]["message"], data
+    assert hdrs.get("x-request-id") or hdrs.get("X-Request-Id"), f"应带 X-Request-Id 头，实到 {hdrs}"
     # 非流式：send(stream=False)，且只调一次（分支 A 无重试）
     assert len(calls) == 1, f"分支 A 不应重试，实际调用 {len(calls)} 次"
     assert calls[0][2]["stream"] is False, calls[0][2]
@@ -231,8 +237,9 @@ def test_branch_a_stream_trailing_partial_line_flushed():
 def test_branch_a_non_stream_rate_limit_mapped_to_429():
     """
     分支 A 非流式错误统一：上游 500 且 body 含限流特征（ResourceExhausted）
-    → 经 _map_upstream_error 翻译为标准 429 + rate_limit_error + Retry-After，
-    与 _handle_target_request 的错误翻译行为一致（不再原样透传 500）。
+    → assert status `429`, Anthropic envelope `data["type"] == "error"` and
+    `data["error"]["type"] == "rate_limit_error"`, `X-Proxy-Original-Status == "500"`
+    header (NOT inside JSON body), and `Retry-After` header present.
     """
     up = {"error": {"message": "ResourceExhausted: quota depleted", "code": 500}}
     resp = FakeResponse(500, body=json.dumps(up).encode())
@@ -243,10 +250,12 @@ def test_branch_a_non_stream_rate_limit_mapped_to_429():
 
     assert status == 429, f"限流特征应翻译为 429，实到 {status}"
     data = json.loads(raw)
+    assert data["type"] == "error", data
     assert data["error"]["type"] == "rate_limit_error", data
-    assert data["error"]["original_status"] == 500, data
-    assert hdrs.get("retry-after"), f"应带 Retry-After 头，实到 {hdrs}"
-    # 非可识别错误仍原样透传由 test_branch_a_non_stream_upstream_502 锁定（不变）
+    assert "original_status" not in data["error"], f"original_status 不应在 JSON body 内: {data}"
+    orig_status_header = hdrs.get("x-proxy-original-status") or hdrs.get("X-Proxy-Original-Status")
+    assert orig_status_header == "500", f"应带 X-Proxy-Original-Status: 500 头，实到 {hdrs}"
+    assert hdrs.get("retry-after") or hdrs.get("Retry-After"), f"应带 Retry-After 头，实到 {hdrs}"
 
 
 def main():

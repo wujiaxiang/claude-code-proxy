@@ -13,6 +13,7 @@ import ipaddress
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.responses import HTMLResponse
 import uuid
+import hashlib
 import time
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +27,7 @@ if __name__ == "__main__" and "server" not in sys.modules:
 # Copilot 网关符号（从 gateways/copilot.py 拆分导入；内部对 server 模块为延迟导入，无循环依赖）
 from gateways.copilot import (
     _RESPONSES_FINISH_REASON_MAP,
+    ResponsesUpstreamFailedError,
     _copilot_context_error,
     _copilot_chat_to_responses_body,
     _copilot_responses_to_chat_body,
@@ -43,27 +45,6 @@ from gateways.open_go import (
     open_go_responses_to_chat,
     open_go_write_responses_stream,
 )
-
-# CodeBuddy 网关符号（从 gateways/codebuddy.py 拆分导入；内部对 server 模块为延迟导入，无循环依赖）
-from gateways.codebuddy import (
-    _CODEBUDDY_DROP_KEYS,
-    _CODEBUDDY_SYS_REWRITES,
-    _clean_codebuddy_body,
-    _aggregate_codebuddy_stream,
-    _normalize_codebuddy_sse_line,
-)
-
-# Gemini 原生协议转换（从 gateways/gemini_native.py 拆分导入；内部对 server 模块为延迟导入，无循环依赖）
-from gateways.gemini_native import (
-    _GEMINI_NATIVE_BASE,
-    _openai_to_gemini_body,
-    _gemini_to_openai_response,
-    _gemini_chunk_to_openai,
-    _handle_gemini_native,
-)
-
-# Trae Work 网关符号（从 gateways/trae_work.py 拆分导入；内部对 server 模块为延迟导入，无循环依赖）
-from gateways.trae_work import _handle_traework
 
 
 # 模型注册表（从 gateways/models.py 下沉；内部对 server 模块为延迟导入，无循环依赖）
@@ -83,6 +64,7 @@ from gateways.models import (
 )
 import gateways.models as _gmodels  # 模型缓存状态（_DOWNSTREAM_MODELS_CACHE）归 gateways.models 模块所有，需模块属性实时读取
 from gateways.messages_contract import filter_messages_request  # passthrough /v1/messages 请求体字段白名单过滤
+from gateways.thinking import resolve_header_effort
 
 # 翻译层符号（从 server.py 拆出至 gateways/translate.py；内部对 server 模块为延迟导入，
 # 现仅保留 token 估算族——LiteLLM 翻译链与 provider 策略已随分支 C 删除）
@@ -92,12 +74,18 @@ from gateways.translate import (
 
 # 错误翻译层（从 gateways/errors.py 下沉；内部对 server 模块为延迟导入，无循环依赖）
 from gateways.errors import (
+    _BEARER_RE,
+    _SK_TOKEN_RE,
     _VENDOR_ERROR_MAPS,
     _VENDOR_ERROR_PATTERNS,
     _VENDOR_RETRY_AFTER,
+    ErrorDecision,
+    _has_context_length_phrase,
     _map_upstream_error,
     _vendor_body_retryable,
+    classify_error,
 )
+from gateways.usage import NormalizedUsage, normalize_usage
 
 # 破解网关公共能力（额度/签到/刷新状态查询 + tc 解密）
 try:
@@ -140,26 +128,39 @@ _TARGET_HTTPX_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
 _UPSTREAM_MAX_RETRIES = int(os.environ.get("UPSTREAM_MAX_RETRIES", "3"))
 _UPSTREAM_RETRY_BACKOFF_BASE = float(os.environ.get("UPSTREAM_RETRY_BACKOFF_BASE", "1.0"))
 _UPSTREAM_RETRY_BACKOFF_MAX = float(os.environ.get("UPSTREAM_RETRY_BACKOFF_MAX", "8.0"))
-# 触发重试的 httpx 异常类型
-_UPSTREAM_RETRYABLE_EXC = (
+# 触发重试的 httpx 异常类型：非幂等方法仅重试建连前失败，幂等方法可额外重试 ReadError/RemoteProtocolError
+_UPSTREAM_CONNECT_RETRYABLE_EXC = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
+)
+_UPSTREAM_IDEMPOTENT_RETRYABLE_EXC = _UPSTREAM_CONNECT_RETRYABLE_EXC + (
     httpx.ReadError,
     httpx.RemoteProtocolError,
 )
+_UPSTREAM_RETRYABLE_EXC = _UPSTREAM_IDEMPOTENT_RETRYABLE_EXC
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
 
 async def _retry_upstream_send(client, req, stream=False, label=""):
     """带退避的上游请求重试包装器。
 
-    遇到连接级错误（ReadError/ConnectError/RemoteProtocolError）时自动重试，
+    ConnectError/ConnectTimeout 对所有方法均重试；
+    ReadError/RemoteProtocolError 仅对幂等方法（GET/HEAD/OPTIONS/PUT/DELETE）重试，
+    避免 POST/PATCH 等非幂等请求在已发出后重复执行。
     指数退避：base * 2^attempt（上限 _UPSTREAM_RETRY_BACKOFF_MAX）。
     其他异常（ReadTimeout、HTTP 错误状态码）不重试，由上层处理。
     """
+    raw_method = req.get("method") if isinstance(req, dict) else getattr(req, "method", None)
+    method = str(raw_method or "").upper()
+    retryable_exc = (
+        _UPSTREAM_IDEMPOTENT_RETRYABLE_EXC
+        if method in _IDEMPOTENT_HTTP_METHODS
+        else _UPSTREAM_CONNECT_RETRYABLE_EXC
+    )
     for attempt in range(_UPSTREAM_MAX_RETRIES + 1):
         try:
             return await client.send(req, stream=stream)
-        except _UPSTREAM_RETRYABLE_EXC as exc:
+        except retryable_exc as exc:
             if attempt < _UPSTREAM_MAX_RETRIES:
                 backoff = min(
                     _UPSTREAM_RETRY_BACKOFF_BASE * (2 ** attempt),
@@ -213,58 +214,6 @@ if LOG_FILE:
     logger.warning(
         f"📄 File log enabled: path={_log_path} rotate={LOG_ROTATE_WHEN}/{LOG_ROTATE_INTERVAL} retention_days={LOG_RETENTION_DAYS}"
     )
-
-# ── 网关专用日志（codebuddy / trae-work 独立文件，2026-08-05）─────
-# 破解网关请求量大且排查需要细粒度请求/响应日志（content_filter 拦截、
-# tool_call 变体等），独立文件避免污染 proxy.log 主日志。
-# 命名规则：<LOG_FILE 同名目录>/<label>.log（如 proxy.log → codebuddy.log）。
-# 仅 DEBUG 模式写入完整请求/响应（含 body 摘要）；INFO 只记关键事件。
-_GATEWAY_LOG_SUFFIX = {
-    "codebuddy": "codebuddy",
-    "trae-work": "traework",
-}
-
-
-def _setup_gateway_logger(name: str) -> logging.Logger:
-    """为指定网关建独立文件 logger（始终创建，路径固定 <server.py 同目录>/<name>.log）。
-
-    不依赖 LOG_FILE/.env 配置；与 proxy.log 轮转策略同步。"""
-    gw = logging.getLogger(f"gateway.{name}")
-    gw.setLevel(logging.DEBUG if DEBUG else logging.INFO)
-    gw.propagate = False  # 不冒泡到 root，避免重复写 proxy.log
-    try:
-        # 始终创建文件（与 LOG_FILE 是否设置无关）
-        # 路径：proxy.log 同目录/<name>.log，如 /root/.../codebuddy.log
-        suffix = _GATEWAY_LOG_SUFFIX.get(name, name)
-        if LOG_FILE:
-            _base = Path(LOG_FILE).expanduser()
-            _gw_path = _base.with_name(f"{_base.stem}-{suffix}.log")
-        else:
-            # 无 LOG_FILE 时：基于 server.py 同目录
-            import __main__
-            _server_dir = Path(__file__).parent.resolve()
-            _gw_path = _server_dir / f"{suffix}.log"
-        _gh = TimedRotatingFileHandler(
-            filename=str(_gw_path),
-            when=LOG_ROTATE_WHEN,
-            interval=max(1, LOG_ROTATE_INTERVAL),
-            backupCount=max(0, LOG_RETENTION_DAYS),
-            encoding="utf-8",
-        )
-        _gh.setLevel(logging.DEBUG if DEBUG else logging.INFO)
-        _gh.setFormatter(logging.Formatter(_log_fmt))
-        gw.addHandler(_gh)
-        _cleanup_old_log_files(str(_gw_path), LOG_RETENTION_DAYS)
-        logger.warning(f"📄 Gateway log enabled: {name} → {_gw_path}")
-    except Exception as _e:
-        logger.warning(f"⚠️  Gateway log setup failed for {name}: {_e}")
-        gw.addHandler(logging.StreamHandler())
-        gw.handlers[-1].setFormatter(logging.Formatter(_log_fmt))
-    return gw
-
-
-codebuddy_logger = _setup_gateway_logger("codebuddy")
-traework_logger = _setup_gateway_logger("trae-work")
 
 # Configure uvicorn to be quieter
 
@@ -331,14 +280,18 @@ _http_client: Optional[httpx.AsyncClient] = None
 async def get_http_client() -> httpx.AsyncClient:
     """获取全局共享的 httpx 异步客户端，复用连接池。"""
     global _http_client
-    if _http_client is None or _http_client.is_closed:
+    if (
+        _http_client is None
+        or getattr(_http_client, "is_closed", True)
+        or type(_http_client) is not httpx.AsyncClient
+    ):
         _http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(300.0, connect=10.0),
             trust_env=False,  # 不使用系统代理，避免代理干扰直连上游
             limits=httpx.Limits(
-                max_connections=50,
-                max_keepalive_connections=10,
-            ),
+                max_connections=200,
+                max_keepalive_connections=50,
+            ),  # 增加连接池上限，为 multi-hop (8081 -> 8080 -> 8082 -> upstream) 提供充足 headroom
         )
     return _http_client
 
@@ -384,10 +337,12 @@ def _guard_anthropic_sse_error_frame(frame_text: str) -> Optional[Tuple[int, str
     （非 error 帧 / data 缺失 / JSON 解析失败 / 结构不符）一律返回
     ``None`` —— fail-open，调用方对 None 必须原样透传该帧，不中断流。
     """
-    if "event: error" not in frame_text and "event:error" not in frame_text:
+    normalized = frame_text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.splitlines()
+    if not any(ln.strip() in ("event: error", "event:error") for ln in lines):
         return None
     data_line = None
-    for line in frame_text.splitlines():
+    for line in lines:
         if line.startswith("data:"):
             data_line = line[len("data:"):].strip()
             break
@@ -404,37 +359,55 @@ def _guard_anthropic_sse_error_frame(frame_text: str) -> Optional[Tuple[int, str
         return None
     err_type = err_detail.get("type", "api_error")
     err_msg = err_detail.get("message", "SSE error frame")
-    err_status = _ANTHROPIC_ERR_TYPE_TO_STATUS.get(err_type, 500)
+    err_status = _ANTHROPIC_ERR_TYPE_TO_STATUS.get(err_type)
+    if err_status is None:
+        mapped = _map_upstream_error(data_line)
+        err_status = mapped[0] if mapped is not None else 500
     return (err_status, err_type, err_msg)
 
 
 def _guard_anthropic_sse_stream(raw_bytes: bytes) -> Optional[Tuple[int, str, str]]:
-    """对整段 Anthropic SSE 响应字节做 `event: error` / 畸形终止帧扫描（config-gated 调用方）。
+    """对整段 Anthropic SSE 响应字节做显式 `event: error` 帧扫描（config-gated 调用方）。
 
-    两级检测，均 fail-open（识别不了就返回 None，调用方须原样透传，不中断流）：
-    1. 逐帧（以空行分隔）调用 `_guard_anthropic_sse_error_frame`——严格匹配
-       `event: error` + 合法 JSON error 信封的帧，命中即返回其翻译结果。
-    2. 若未命中任何结构化 error 帧，回退用 (T6 broadened) `_map_upstream_error`
-       对整段文本做子串匹配——覆盖“畸形终止帧”场景：上游未按标准 SSE error
-       信封格式收尾，而是吐出裸文本/非 JSON 错误片段（如限流/过载文案），
-       命中映射表关键字仍可翻译；未命中任何已知特征则返回 None。
-
-    本函数只读不改：不修改 `raw_bytes`，不改写任何非 error 帧。仅用于
-    “是否需要拦截整个响应”的判定，真正的透传字节流由调用方另行处理。
+    仅在检测到显式 `event: error` 帧且为合法 JSON error 信封时触发翻译，
+    绝不对正常助手文本输出做子串扫描；识别不了则返回 None（fail-open 原样透传）。
     """
     try:
-        text = raw_bytes.decode("utf-8")
+        text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     except Exception:
         return None
     for frame in text.split("\n\n"):
         result = _guard_anthropic_sse_error_frame(frame)
         if result is not None:
             return result
-    fallback = _map_upstream_error(text)
-    if fallback is not None:
-        status, err_type = fallback
-        return (status, err_type, "malformed terminal SSE frame recognized via vendor error map")
     return None
+
+
+def _parse_json_error_envelope(text: str) -> Optional[Tuple[int, str, str]]:
+    """识别上游 HTTP 200 返回的非 SSE JSON 错误响应体（如 {"type": "error", ...}）。"""
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    err_detail = obj.get("error")
+    if obj.get("type") != "error" and not isinstance(err_detail, dict):
+        return None
+    if isinstance(err_detail, dict):
+        err_type = str(err_detail.get("type") or "api_error")
+        err_msg = str(err_detail.get("message") or obj.get("message") or "Upstream JSON error")
+    else:
+        err_type = str(obj.get("error_type") or "api_error")
+        err_msg = str(obj.get("message") or err_detail or "Upstream JSON error")
+    err_status = _ANTHROPIC_ERR_TYPE_TO_STATUS.get(err_type)
+    if err_status is None:
+        mapped = _map_upstream_error(text)
+        if mapped is not None:
+            err_status, err_type = mapped
+        else:
+            err_status = 502
+    return (err_status, err_type, err_msg)
 
 
 @asynccontextmanager
@@ -601,20 +574,52 @@ from fastapi.exceptions import RequestValidationError
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    body = await request.body() if request.method == "POST" else b""
-    try:
-        body_json = json.loads(body.decode("utf-8")) if body else {}
-    except Exception:
-        body_json = {"raw": body.decode("utf-8", errors="replace")[:2000]}
-    logger.error(
-        f"❌ VALIDATION ERROR: {exc.errors()}\n"
-        f"📋 PATH: {request.url.path}\n"
-        f"📋 MODEL: {body_json.get('model', 'N/A')}\n"
-        f"📋 THINKING: {body_json.get('thinking', 'N/A')}\n"
-        f"📋 KEYS: {list(body_json.keys())}\n"
-        f"📋 BODY PREVIEW: {json.dumps(body_json, ensure_ascii=False)[:2000]}"
+    rid = _get_or_create_request_id(dict(request.headers.items()))
+    err_summary = "; ".join(
+        f"{'.'.join(str(x) for x in e.get('loc', ()))}: {e.get('msg', '')}"
+        for e in exc.errors()[:5]
+    ) or "Request validation failed"
+    logger.warning(_format_err_line(rid, "anthropic:8081", None, 422, 422, "422_validation", err_summary))
+    if DEBUG:
+        try:
+            body = await request.body() if request.method == "POST" else b""
+            logger.debug(f"[{rid}] 422 body preview: {body.decode('utf-8', errors='replace')[:500]}")
+        except Exception:
+            pass
+    return _anthropic_error_response(
+        422,
+        "invalid_request_error",
+        err_summary,
+        request_id=rid,
+        origin="anthropic:8081",
+        error_code="422_validation",
     )
-    return JSONResponse(status_code=422, content={"detail": exc.errors(), "body": body_json})
+
+
+@dashboard_app.exception_handler(RequestValidationError)
+async def dashboard_validation_exception_handler(request: Request, exc: RequestValidationError):
+    rid = _get_or_create_request_id(dict(request.headers.items()))
+    err_summary = "; ".join(
+        f"{'.'.join(str(x) for x in e.get('loc', ()))}: {e.get('msg', '')}"
+        for e in exc.errors()[:5]
+    ) or "Request validation failed"
+    logger.warning(_format_err_line(rid, f"dashboard:{_DASHBOARD_PORT}", None, 422, 422, "422_validation", err_summary))
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "message": err_summary,
+                "type": "invalid_request_error",
+                "code": "422_validation",
+                "param": None,
+            }
+        },
+        headers={
+            "X-Request-Id": rid,
+            "X-Proxy-Origin": f"dashboard:{_DASHBOARD_PORT}",
+            "X-Proxy-Error-Class": "422_validation",
+        },
+    )
 
 # ─── GitHub Copilot Enterprise 配置 ───
 # COPILOT_GHE_TOKEN：私密凭据，已收敛到 secrets.json copilot_token 字段（唯一事实源，
@@ -699,7 +704,7 @@ def _bump_anthropic_usage(field: str, n: int = 1):
         pass
 
 
-def _bump_aggregator_usage(vm_id, port, model, outcome, error_type):
+def _bump_aggregator_usage(vm_id, port, model, outcome, error_type=None, *, latency_ms: float = 0.0):
     """聚合网关 note_request 旁路累加（engine.py 调用）。旁路观测，异常绝不回抛。"""
     try:
         if not vm_id:
@@ -718,6 +723,10 @@ def _bump_aggregator_usage(vm_id, port, model, outcome, error_type):
             d["err"] += 1
             if error_type:
                 d["error_types"][str(error_type)] = d["error_types"].get(str(error_type), 0) + 1
+        lat = float(latency_ms or 0.0)
+        if lat >= 0:
+            d["latency_sum_ms"] += int(round(lat))
+            d["latency_count"] += 1
     except Exception:
         pass
 
@@ -944,6 +953,143 @@ def _bump_model_error(label: str, model, error_type: str) -> None:
         pass
 
 
+def _bump_model_tokens(label: str, model: Optional[str], usage: Optional[NormalizedUsage]) -> None:
+    """累加模型级 token 用量到内存统计与持久化累加器。旁路观测，异常绝不回抛。"""
+    try:
+        if not model or usage is None:
+            return
+        pt = int(usage.input_total or 0)
+        ct = int(usage.output_total or 0)
+        if pt <= 0 and ct <= 0:
+            return
+        ms = _MODEL_STATS.setdefault(label, {}).setdefault(
+            model, {"requests": 0, "ok": 0, "err": 0, "translated429": 0}
+        )
+        ms["prompt_tokens"] = ms.get("prompt_tokens", 0) + pt
+        ms["completion_tokens"] = ms.get("completion_tokens", 0) + ct
+        if label != "anthropic":
+            a = _TODAY_ACCUM["models"].setdefault(
+                (label, model), {"requests": 0, "ok": 0, "err": 0, "translated429": 0}
+            )
+            a["prompt_tokens"] = a.get("prompt_tokens", 0) + pt
+            a["completion_tokens"] = a.get("completion_tokens", 0) + ct
+    except Exception:
+        pass
+
+
+def _format_err_line(
+    rid: str,
+    hop: str,
+    model: Optional[str],
+    orig: Any,
+    out: int,
+    cls: str,
+    msg: str,
+    *,
+    action: str = "",
+    retry_after: Optional[int] = None,
+    ms: Optional[float] = None,
+) -> str:
+    """构造单行结构化错误日志（脱敏 Bearer/sk- 凭据）。"""
+    safe_msg = _BEARER_RE.sub("Bearer [REDACTED]", str(msg or ""))
+    safe_msg = _SK_TOKEN_RE.sub("[REDACTED]", safe_msg)
+    safe_msg = " ".join(safe_msg.splitlines()).strip().replace('"', "'")[:200]
+    parts = [
+        f"ERR rid={rid}",
+        f"hop={hop}",
+        f"model={model or '-'}",
+        f"orig={orig if orig is not None else '-'}",
+        f"out={out}",
+        f"cls={cls}",
+    ]
+    if action:
+        parts.append(f"action={action}")
+    if retry_after is not None:
+        parts.append(f"retry_after={retry_after}")
+    if ms is not None:
+        parts.append(f"ms={int(round(ms))}")
+    parts.append(f'msg="{safe_msg}"')
+    return " ".join(parts)
+
+
+def _error_headers(
+    rid: str,
+    origin: str,
+    decision: Optional[ErrorDecision] = None,
+    original_status: Optional[int] = None,
+) -> Dict[str, str]:
+    """生成统一错误追踪响应头（X-Request-Id / X-Proxy-* / Retry-After）。"""
+    hdrs: Dict[str, str] = {
+        "X-Request-Id": rid,
+        "X-Proxy-Origin": origin,
+    }
+    if decision is not None:
+        if original_status is not None and original_status != decision.http_status:
+            hdrs["X-Proxy-Original-Status"] = str(original_status)
+        if decision.error_code:
+            hdrs["X-Proxy-Error-Class"] = decision.error_code
+        if decision.retry_after is not None:
+            hdrs["Retry-After"] = str(decision.retry_after)
+    return hdrs
+
+
+def _anthropic_error_response(
+    status: int,
+    error_type: str,
+    message: str,
+    *,
+    request_id: str,
+    origin: str = "anthropic:8081",
+    error_code: Optional[str] = None,
+    original_status: Optional[int] = None,
+    retry_after: Optional[int] = None,
+) -> JSONResponse:
+    """构造 8081 Anthropic 原生错误信封响应（含追踪头）。"""
+    hdrs: Dict[str, str] = {
+        "X-Request-Id": request_id,
+        "X-Proxy-Origin": origin,
+    }
+    if original_status is not None and original_status != status:
+        hdrs["X-Proxy-Original-Status"] = str(original_status)
+    if error_code:
+        hdrs["X-Proxy-Error-Class"] = error_code
+    if retry_after is not None:
+        hdrs["Retry-After"] = str(retry_after)
+    return JSONResponse(
+        content={
+            "type": "error",
+            "error": {"type": error_type or "api_error", "message": message},
+        },
+        status_code=status,
+        headers=hdrs,
+    )
+
+
+def _anthropic_decision_response(
+    decision: ErrorDecision,
+    *,
+    request_id: str,
+    origin: str = "anthropic:8081",
+    original_status: Optional[int] = None,
+) -> JSONResponse:
+    """把 ErrorDecision 渲染为 8081 Anthropic 原生错误 JSONResponse。"""
+    msg = decision.message
+    if decision.error_code == "context_length_exceeded":
+        msg = msg or "context length exceeded"
+        if not msg.lower().startswith("prompt is too long"):
+            msg = f"prompt is too long: {msg}"
+    return _anthropic_error_response(
+        decision.http_status,
+        decision.error_type or "api_error",
+        msg,
+        request_id=request_id,
+        origin=origin,
+        error_code=decision.error_code,
+        original_status=original_status,
+        retry_after=decision.retry_after,
+    )
+
+
 # ─── HTTP 代理共享工具函数（所有端口统一用，不要各写各的） ───
 
 # 响应头透传时剔除的字段：
@@ -957,6 +1103,7 @@ _PROXY_STRIP_RESP_HEADERS = frozenset(("transfer-encoding", "connection", "conte
 # `from server import _write_response` 等延迟导入继续有效（零改动网关层）。
 from server_http import (
     _parse_http_request,
+    _get_or_create_request_id,
     _write_error_response,
     _SseLineBuffer,
     _write_response,
@@ -1025,6 +1172,10 @@ def _resolve_auth(headers: dict, target: Optional[dict] = None, provider: Option
             api_key = os.environ.get(target["apikeyEnv"], "")
             if api_key:
                 logger.debug(f"key: read from env ${target['apikeyEnv']} ({target.get('label', 'unknown')})")
+        if not api_key and target.get("secretRef"):
+            api_key = _cfg.resolve_secret(target, _SECRETS)
+            if api_key:
+                logger.debug(f"key: read from secretRef {target['secretRef']} ({target.get('label', 'unknown')})")
 
     if api_key:
         fwd["authorization"] = f"Bearer {api_key}"
@@ -1067,24 +1218,7 @@ def _handler_prepare_body(target: dict, body_bytes: bytes):
             body_json["model"] = mapped["model"]
         else:
             cross_port_target = dict(mapped)
-    if target.get("cleanCodebuddyBody"):
-        # codebuddy 上游(copilot.tencent.com)不兼容 opencode 注入的思考链参数，
-        # 透传会触发内容过滤拦截(#2071)；剥离而非全白名单，保留腾讯支持的正常字段。
-        body_json = _clean_codebuddy_body(body_json)
     return json.dumps(body_json, ensure_ascii=False).encode("utf-8"), body_json, cross_port_target
-
-
-# ── Gemini 原生协议转换（handler=gemini-native）──
-# 符号已拆分到 gateways/gemini_native.py（见文件顶部 import）。
-
-
-
-# ── Gemini 原生协议转换（handler=gemini-native）──
-# 符号已拆分到 gateways/gemini_native.py（见文件顶部 import）。
-
-
-# ── Trae Work 协议转换（handler=trae-work）──
-# 符号已拆分到 gateways/trae_work.py（见文件顶部 import）。
 
 
 def _handler_prepare_headers(target: dict, fwd_headers: dict, body_json: dict) -> dict:
@@ -1104,11 +1238,14 @@ def _handler_prepare_headers(target: dict, fwd_headers: dict, body_json: dict) -
         token = _cfg.resolve_secret(target, _SECRETS)
         if token:
             fwd_headers["authorization"] = f"Bearer {token}"
-        # crack 类凭据唯一事实源是 secrets.json 注入的 authorization；
+        # crack 类或实际解析出凭据的 secretRef target：唯一事实源是 secrets.json 注入的 authorization；
         # 客户端透传的 x-api-key 必须删除——否则上游（如 codebuddy copilot.tencent.com）
-        # 优先用 x-api-key 校验（dummy 值 → 401 invalid_format），无视已注入的 authorization。
-        if category == "crack":
-            fwd_headers.pop("x-api-key", None)
+        # 优先用 x-api-key 校验（dummy 值 → 401 invalid_format），无视已注入的 authorization，
+        # 或向 free/paid secretRef 上游泄露 dummy 客户端 key。
+        # 非 crack 的 secretRef 若未配置有效秘钥，则保留客户端透传的 x-api-key 兜底。
+        if category == "crack" or token:
+            for _k in [k for k in fwd_headers if k.lower() == "x-api-key"]:
+                del fwd_headers[_k]
     elif "authorization" not in fwd_headers:
         # free/paid 无 secretRef：客户端未带 token → 用自己维护的 secrets.json / apikeyEnv 兜底
         token = _cfg.resolve_secret(target, _SECRETS)
@@ -1220,7 +1357,7 @@ _config_mtimes: Dict[str, float] = {}
 
 async def _reload_targets() -> list:
     """重载 targets.json / secrets.json，diff 端口并动态增删 server。"""
-    global _TARGETS, _SECRETS, _MODELS_CFG, COPILOT_GHE_TOKEN, _MODEL_REGISTRY
+    global _TARGETS, _SECRETS, _MODELS_CFG, _SERVER_CFG, DEBUG, COPILOT_GHE_TOKEN, _MODEL_REGISTRY
     changes = []
     cfg = _cfg.load_targets()
     errors = _cfg.validate_targets(cfg)
@@ -1228,6 +1365,19 @@ async def _reload_targets() -> list:
         summary = [f"{e['path']}: {e['msg']}" for e in errors]
         logger.error(f"配置校验失败，拒绝重载: {summary}")
         return [f"❌ 校验失败: {summary}"]
+    _SERVER_CFG = cfg.get("server", _cfg.DEFAULT_SERVER_CONFIG)
+    _new_debug = os.environ.get("DEBUG", str(_SERVER_CFG["log"]["debug"])).lower() == "true"
+    if _new_debug != DEBUG:
+        DEBUG = _new_debug
+        _new_level = logging.DEBUG if DEBUG else logging.INFO
+        _root_log = logging.getLogger()
+        _root_log.setLevel(_new_level)
+        for _h in _root_log.handlers:
+            _h.setLevel(_new_level)
+        logger.setLevel(_new_level)
+        for _h in logger.handlers:
+            _h.setLevel(_new_level)
+        changes.append(f"log.debug={DEBUG}")
     _TARGETS = cfg.get("targets", [])
     # 8081 的 models/modelDefaults 嵌套在 handler=="anthropic" 的 target 内
     # （与 _load_vendor_targets 同源，热重载时同步更新 _MODELS_CFG）。
@@ -1449,12 +1599,20 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
     # （真正赋值处）在 try 内部靠后位置——若异常发生在赋值之前，except 里读未绑定局部变量
     # 会抛 UnboundLocalError，把错误处理路径本身打断（连 502/503 都写不出去）。
     _req_model = None
+    _origin = f"{label}:{target.get('listenPort', '')}"
+    request_id = "req_unknown"
+    _req_start = time.monotonic()
     try:
         # 可变状态对象：跟踪响应 headers 是否已写入下游（用于流式中途异常时避免二次写状态行）
         write_state = {"headers_sent": False}
         method, path, raw_path, headers, body = await _parse_http_request(reader)
         if method is None:
+            try:
+                writer.close()
+            except Exception:
+                pass
             return
+        request_id = _get_or_create_request_id(headers)
 
         # ── 内建 JSON 端点 ──
         if path == "/__proxy_info__":
@@ -1483,12 +1641,44 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(payload.encode()), payload.encode()))
             await writer.drain(); writer.close(); return
 
-        # ── /dashboard：代理到 8081 FastAPI ──
-        if path == "/dashboard" and method == "GET":
-            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), trust_env=False) as c:
-                resp = await c.get(f"http://127.0.0.1:{_DASHBOARD_PORT}/dashboard")
-                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s" % (len(resp.content), resp.content))
-                await writer.drain()
+        # ── /dashboard 与 /dashboard/*（含 /dashboard/static/*）：代理到 dashboard FastAPI ──
+        if (path == "/dashboard" or path.startswith("/dashboard/")) and method in ("GET", "HEAD"):
+            c = await get_http_client()
+            _dash_req_hdrs = {}
+            if headers.get("if-none-match"):
+                _dash_req_hdrs["If-None-Match"] = headers["if-none-match"]
+            if headers.get("if-modified-since"):
+                _dash_req_hdrs["If-Modified-Since"] = headers["if-modified-since"]
+            resp = await c.request(
+                method,
+                f"http://127.0.0.1:{_DASHBOARD_PORT}{raw_path}",
+                headers=_dash_req_hdrs,
+                timeout=httpx.Timeout(15.0, connect=3.0),
+            )
+            _dash_status = resp.status_code
+            _dash_reason = resp.reason_phrase or _get_status_reason(_dash_status)
+            _hdr_lines = [f"HTTP/1.1 {_dash_status} {_dash_reason}"]
+            if "content-type" in resp.headers:
+                _hdr_lines.append(f"Content-Type: {resp.headers['content-type']}")
+            elif _dash_status not in (204, 304):
+                _hdr_lines.append("Content-Type: text/html; charset=utf-8")
+            for _hk, _hname in (
+                ("etag", "ETag"),
+                ("cache-control", "Cache-Control"),
+                ("last-modified", "Last-Modified"),
+            ):
+                if _hk in resp.headers:
+                    _hdr_lines.append(f"{_hname}: {resp.headers[_hk]}")
+            if _dash_status in (204, 304):
+                writer.write(("\r\n".join(_hdr_lines) + "\r\n\r\n").encode("utf-8"))
+            elif method == "HEAD":
+                if "content-length" in resp.headers:
+                    _hdr_lines.append(f"Content-Length: {resp.headers['content-length']}")
+                writer.write(("\r\n".join(_hdr_lines) + "\r\n\r\n").encode("utf-8"))
+            else:
+                _hdr_lines.append(f"Content-Length: {len(resp.content)}")
+                writer.write(("\r\n".join(_hdr_lines) + "\r\n\r\n").encode("utf-8") + resp.content)
+            await writer.drain()
             writer.close(); return
 
         # ── /api/*：代理到 8081 FastAPI（dashboard 管理接口）──
@@ -1500,11 +1690,18 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
         if (path == "/api" or path.startswith("/api/")) and not (
             _route_prefix and path.startswith(_route_prefix)
         ):
-            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0), trust_env=False) as c:
-                fwd = {k: v for k, v in headers.items() if k.lower() not in ("host", "connection", "content-length")}
-                fwd["host"] = f"127.0.0.1:{_DASHBOARD_PORT}"
-                req = c.build_request(method, f"http://127.0.0.1:{_DASHBOARD_PORT}{raw_path}", headers=fwd, content=body if body else None)
-                resp = await c.send(req, stream=True)
+            c = await get_http_client()
+            fwd = {k: v for k, v in headers.items() if k.lower() not in ("host", "connection", "content-length")}
+            fwd["host"] = f"127.0.0.1:{_DASHBOARD_PORT}"
+            req = c.build_request(
+                method,
+                f"http://127.0.0.1:{_DASHBOARD_PORT}{raw_path}",
+                headers=fwd,
+                content=body if body else None,
+                timeout=httpx.Timeout(30.0),
+            )
+            resp = await c.send(req, stream=True)
+            try:
                 if "text/event-stream" in resp.headers.get("content-type", ""):
                     writer.write(f"HTTP/1.1 {resp.status_code} {resp.reason_phrase or 'OK'}\r\n".encode())
                     for k, v in resp.headers.items():
@@ -1525,39 +1722,52 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
                     writer.write(f"HTTP/1.1 {resp.status_code} {resp.reason_phrase or 'OK'}\r\n{resp_headers}Content-Length: {len(resp_body)}\r\n\r\n".encode())
                     writer.write(resp_body)
                     await writer.drain()
+            finally:
+                aclose = getattr(resp, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
             writer.close(); return
 
-        stats["totalRequests"] += 1
+        _is_models_discovery = (
+            method in ("GET", "HEAD")
+            and raw_path.split("?", 1)[0].rstrip("/") in ("/v1/models", "/models")
+        )
+        if target.get("handler") != "aggregator" and not _is_models_discovery:
+            stats["totalRequests"] += 1
         # 8080 聚合网关的端口级统计走独立的 _AGGREGATOR_ACCUM → aggregator_daily，
-        # 不进 usage_daily（否则与它转发到的下游真实端口重复计数）。
-        if target.get("handler") != "aggregator":
+        # 不进 usage_daily（否则与它转发到的下游真实端口重复计数）。8099 决策聚合端口
+        # 同理（按 model 转发到本地其它 target 端口，那些端口会各自计数）。
+        if target.get("handler") not in ("aggregator", "systemone") and not _is_models_discovery:
             _bump_usage_target(label, "totalRequests")
 
         # ── crack 类缺 token → 401（不转发上游）──
         if target.get("category") == "crack" and not _cfg.resolve_secret(target, _SECRETS):
-            err_payload = json.dumps({
-                "error": {
-                    "type": "missing_token",
-                    "message": f"请到 dashboard (http://127.0.0.1:{_DASHBOARD_PORT}/dashboard) 填写 {target.get('secretRef', label)} token",
-                }
-            })
-            writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(err_payload.encode()), err_payload.encode()))
-            await writer.drain(); writer.close(); return
-
-        # ── Gemini 原生协议代理（OpenAI 请求 ↔ generateContent）──
-        if target.get("handler") == "gemini-native":
-            await _handle_gemini_native(writer, target, method, path, headers, body, stats, label)
-            return
-
-        # ── Trae Work 协议代理（OpenAI 请求 → llm_utils_chat）──
-        if target.get("handler") == "trae-work":
-            await _handle_traework(writer, target, method, path, headers, body, stats, label)
+            stats["passthroughError"] += 1
+            await _write_error_response(
+                writer,
+                401,
+                f"请到 dashboard (http://127.0.0.1:{_DASHBOARD_PORT}/dashboard) 填写 {target.get('secretRef', label)} token",
+                error_type="authentication_error",
+                error_code="401_auth",
+                protocol="openai",
+                request_id=request_id,
+                origin=_origin,
+            )
             return
 
         # ── 聚合网关（虚拟模型 → 池成员路由 + 会话粘性 + 熔断）──
         if target.get("handler") == "aggregator":
             from gateways.aggregator.http_adapter import _handle_aggregate_request
             await _handle_aggregate_request(reader, writer, target, method, path, raw_path, headers, body)
+            return
+
+        # ── 决策协议聚合（System One / OpenAI Decisions → 本地决策模型端口）──
+        if target.get("handler") == "systemone":
+            from gateways.systemone import _handle_systemone_request
+            await _handle_systemone_request(writer, target, method, path, raw_path, headers, body, stats, label)
             return
 
         # ── 上游转发（含路径重写 + handler body/header 处理）──
@@ -1571,26 +1781,6 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
                 _req_model = json.loads(body).get("model")
             except Exception:
                 pass
-
-        # ── codebuddy 请求入站诊断日志（2026-08-05）──
-        # 独立 codebuddy.log：记录请求 model/stream/body 摘要 + system prompt 前 200 字符，
-        # 用于定位上游 content_filter 拦截的触发因素（透传模式下客户端只能看到 200 空 SSE）。
-        if target.get("label") == "codebuddy" and _req_model:
-            _sys_preview = ""
-            if body_json and isinstance(body_json, dict):
-                for _m in (body_json.get("messages") or []):
-                    if isinstance(_m, dict) and _m.get("role") == "system":
-                        _sc = _m.get("content")
-                        if isinstance(_sc, str):
-                            _sys_preview = _sc[:200]
-                        elif isinstance(_sc, list):
-                            _sys_preview = json.dumps(_sc, ensure_ascii=False)[:200]
-                        break
-            _cb_body_preview = body[:300].decode("utf-8", errors="replace") if body else ""
-            codebuddy_logger.debug(
-                f"[codebuddy] {method} {path} model={_req_model} stream={bool(body_json and body_json.get('stream'))} "
-                f"sys[:200]={_sys_preview!r} body[:300]={_cb_body_preview!r}"
-            )
 
         # ── Copilot /responses 桥接：responsesModels 名单内的模型走 /responses 协议 ──
         # 上游部分模型（gpt-5.6-terra 等）只支持 /responses 端点，不支持 /chat/completions。
@@ -1629,8 +1819,9 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
                 body_json["model"] = cross_port_target["model"]
                 body_bytes = json.dumps(body_json, ensure_ascii=False).encode("utf-8")
             upstream_url = f"http://127.0.0.1:{_cross_port}{raw_path}"
-            fwd_headers = {k: v for k, v in headers.items() if k.lower() not in ("host", "connection", "content-length", "transfer-encoding")}
+            fwd_headers = {k: v for k, v in headers.items() if k.lower() not in ("host", "connection", "content-length", "transfer-encoding", "x-request-id")}
             fwd_headers["host"] = f"127.0.0.1:{_cross_port}"
+            fwd_headers["x-request-id"] = request_id
             logger.info(f"[{label}] cross-port route: {_req_model} → 127.0.0.1:{_cross_port}{raw_path} model={cross_port_target['model']}")
         else:
             transport = "https" if target.get("targetProtocol", "https") == "https" else "http"
@@ -1655,53 +1846,124 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
             if _is_internal_host(target["targetHost"]) and not target.get("allowInternal", False):
                 logger.warning(f"[{label}] blocked egress to internal host: {target['targetHost']}")
                 await _write_error_response(
-                    writer, 502, f"targetHost {target['targetHost']!r} is blocked (internal/link-local range)"
+                    writer,
+                    502,
+                    f"targetHost {target['targetHost']!r} is blocked (internal/link-local range)",
+                    error_type="api_error",
+                    error_code="502_bad_gateway",
+                    protocol="openai",
+                    request_id=request_id,
+                    origin=_origin,
                 )
                 return
             upstream_url = f"{transport}://{target['targetHost']}:{target.get('targetPort', 443)}{upstream_path}"
             fwd_headers = _resolve_auth(headers, target=target)
             fwd_headers["host"] = target["targetHost"]
             fwd_headers = _handler_prepare_headers(target, fwd_headers, body_json)
+            for _k in [k for k in fwd_headers if k.lower() == "x-request-id"]:
+                del fwd_headers[_k]
+            fwd_headers["x-request-id"] = request_id
 
-        async with httpx.AsyncClient(timeout=_TARGET_HTTPX_TIMEOUT, trust_env=False) as client:
-            req = client.build_request(method, upstream_url, headers=fwd_headers, content=body_bytes if body_bytes else None)
-            resp = await _retry_upstream_send(client, req, stream=True, label=label)
-
+        client = await get_http_client()
+        req = client.build_request(
+            method,
+            upstream_url,
+            headers=fwd_headers,
+            content=body_bytes if body_bytes else None,
+            timeout=_TARGET_HTTPX_TIMEOUT,
+        )
+        resp = await _retry_upstream_send(client, req, stream=True, label=label)
+        try:
             content_type = resp.headers.get("content-type", "")
             is_stream = "text/event-stream" in content_type
 
             if is_stream:
                 if _use_responses:
                     # 上游 /responses SSE → chat.completions SSE（copilot 与 open-go 共用 Responses 协议）
-                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n")
-                    await writer.drain()
-                    # 标记 headers 已写入（避免后续异常时二次写状态行）
-                    write_state["headers_sent"] = True
-                    if target.get("handler") == "open-go":
-                        await open_go_write_responses_stream(writer, resp, str(_req_model), label)
-                    else:
-                        await _write_copilot_responses_stream(writer, resp, str(_req_model), label)
-                    if _req_model:
-                        _bump_model_stats(label, _req_model, "ok")
-                    writer.close()
+                    if resp.status_code >= 400:
+                        try:
+                            body_bytes = await resp.aread()
+                            body_text = body_bytes.decode("utf-8", errors="replace")
+                            decision = classify_error(resp.status_code, body_text, headers=getattr(resp, "headers", None))
+                            if _req_model:
+                                _bump_model_stats(label, _req_model, "err")
+                                _bump_model_error(label, _req_model, decision.error_code)
+                            stats["passthroughError"] += 1
+                            await _write_error_response(
+                                writer,
+                                decision.http_status,
+                                decision.message,
+                                retry_after=decision.retry_after,
+                                error_type=decision.error_type,
+                                error_code=decision.error_code,
+                                protocol="openai",
+                                request_id=request_id,
+                                origin=_origin,
+                                original_status=resp.status_code,
+                            )
+                            return
+                        finally:
+                            aclose = getattr(resp, "aclose", None)
+                            if aclose is not None:
+                                try:
+                                    await aclose()
+                                except Exception:
+                                    pass
+                    try:
+                        writer.write(
+                            f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                            f"Cache-Control: no-cache\r\nX-Request-Id: {request_id}\r\n\r\n".encode("utf-8")
+                        )
+                        await writer.drain()
+                        # 标记 headers 已写入（避免后续异常时二次写状态行）
+                        write_state["headers_sent"] = True
+                        if target.get("handler") == "open-go":
+                            _stream_ok = bool(await open_go_write_responses_stream(writer, resp, str(_req_model), label))
+                        else:
+                            _stream_ok = bool(await _write_copilot_responses_stream(writer, resp, str(_req_model), label))
+                        if _req_model:
+                            _bump_model_stats(label, _req_model, "ok" if _stream_ok else "err")
+                        if _stream_ok:
+                            stats["passthroughOk"] += 1
+                        else:
+                            stats["passthroughError"] += 1
+                            _bump_model_error(label, _req_model, "502_bad_gateway")
+                    finally:
+                        aclose = getattr(resp, "aclose", None)
+                        if aclose is not None:
+                            try:
+                                await aclose()
+                            except Exception:
+                                pass
+                        try:
+                            writer.close()
+                        except Exception:
+                            pass
                     return
-                # normalizeSse 为真时强制开启 log_sse——规范化依赖行缓冲逐帧处理，
-                # 二者共用同一条链路（配置驱动，不硬编码 label）。
-                _normalize_sse = bool(target.get("normalizeSse"))
                 status, _ = await _write_response(
-                    writer, resp, stats=stats, write_state=write_state,
-                    log_sse=(target.get("label") == "codebuddy" or _normalize_sse),
+                    writer,
+                    resp,
+                    stats=stats,
+                    write_state=write_state,
                     _label=label,
-                    normalize_sse=_normalize_sse,
-                    normalize_finish_reason=bool(target.get("normalizeFinishReason", True)),
+                    extra_headers={"X-Request-Id": request_id},
                 )
                 if _req_model:
                     _bump_model_stats(label, _req_model, "ok" if (status or 0) < 400 else "err")
                 if status and status >= 400:
-                    logger.warning(f"[{label}] stream returned HTTP {status}")
+                    stats["passthroughError"] += 1
+                    _st_dec = classify_error(status, "", headers=getattr(resp, "headers", None))
+                    _bump_model_error(label, _req_model, _st_dec.error_code)
+                    logger.warning(
+                        _format_err_line(
+                            request_id, _origin, _req_model, status, status,
+                            _st_dec.error_code, f"stream returned HTTP {status}",
+                            ms=(time.monotonic() - _req_start) * 1000,
+                        )
+                    )
                 return
 
-            # 非流式：先读 body，再判断是否要翻译 429
+            # 非流式：先读 body，再判断是否要翻译或透传
             resp_body = await resp.aread()
             body_text = resp_body.decode("utf-8", errors="replace")
             status = resp.status_code
@@ -1720,23 +1982,34 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
                         and "object" not in parsed
                     ):
                         effective_status = parsed["code"]
-                        logger.warning(f"[{label}] upstream 200 with embedded error code {effective_status}: {parsed.get('message')[:200]}")
-                        await _write_response_with_status_override(writer, resp, effective_status, stats=stats)
+                        _emb_dec = classify_error(effective_status, body_text, headers=getattr(resp, "headers", None))
+                        if _req_model:
+                            _bump_model_stats(label, _req_model, "err")
+                        _bump_model_error(label, _req_model, _emb_dec.error_code)
+                        logger.warning(
+                            _format_err_line(
+                                request_id, _origin, _req_model, status, effective_status,
+                                _emb_dec.error_code, parsed.get("message", "")[:200],
+                                ms=(time.monotonic() - _req_start) * 1000,
+                            )
+                        )
+                        await _write_response_with_status_override(
+                            writer, resp, effective_status, stats=stats,
+                            extra_headers=_error_headers(request_id, _origin, decision=_emb_dec, original_status=200)
+                        )
                         return
                 except Exception:
                     # JSON 解析失败或不符合错误信封结构 → 走正常透传逻辑
                     pass
 
-            if status >= 400:
-                logger.warning(f"[{label}] HTTP {status}: {body_text[:300]}")
-
-            if label == "copilot-enterprise" and target.get("handler") == "copilot" and status == 400:
+            if target.get("handler") == "copilot" and status == 400:
                 context_error = _copilot_context_error(body_text)
                 if context_error is not None:
                     logger.info(f"[{label}] normalized context window exceeded error")
+                    stats["passthroughError"] += 1
                     if _req_model:
                         _bump_model_stats(label, _req_model, "err")
-                    _bump_model_error(label, _req_model, _classify_http_error(status))
+                    _bump_model_error(label, _req_model, "context_length_exceeded")
                     normalized_resp = httpx.Response(
                         status,
                         headers={k: v for k, v in resp.headers.items()
@@ -1744,12 +2017,18 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
                         content=context_error,
                         request=resp.request,
                     )
-                    await _write_response(writer, normalized_resp, stats=stats, write_state=write_state)
+                    await _write_response(
+                        writer,
+                        normalized_resp,
+                        stats=stats,
+                        write_state=write_state,
+                        extra_headers={"X-Request-Id": request_id},
+                    )
                     return
 
             # ── Copilot / Open-Go /responses 非流式响应转换回 chat.completions 格式 ──
             # 成功(2xx)时上游返回 Responses API 结构（output[]），需转回 chat 结构；
-            # 错误(4xx/5xx)时上游错误本身就是 OpenAI error 格式，直接透传。
+            # status=="failed" 时抛出 ResponsesUpstreamFailedError → 转为 OpenAI 错误信封。
             if _use_responses and status < 400:
                 try:
                     upstream_json = json.loads(body_text)
@@ -1758,132 +2037,238 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
                     else:
                         chat_body = _copilot_responses_to_chat_body(upstream_json, str(_req_model))
                     payload = json.dumps(chat_body, ensure_ascii=False).encode("utf-8")
-                    writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n".encode())
-                    writer.write(payload)
-                    await writer.drain()
-                    writer.close()
+                except ResponsesUpstreamFailedError as e:
                     if _req_model:
-                        _bump_model_stats(label, _req_model, "ok")
+                        _bump_model_stats(label, _req_model, "err")
+                    _bump_model_error(label, _req_model, e.error_code)
+                    stats["passthroughError"] += 1
+                    logger.warning(
+                        _format_err_line(
+                            request_id, _origin, _req_model, status, e.http_status,
+                            e.error_code, str(e),
+                            ms=(time.monotonic() - _req_start) * 1000,
+                        )
+                    )
+                    await _write_error_response(
+                        writer,
+                        e.http_status,
+                        str(e),
+                        error_type=e.error_type,
+                        error_code=e.error_code,
+                        protocol="openai",
+                        request_id=request_id,
+                        origin=_origin,
+                        original_status=status,
+                    )
                     return
                 except Exception as e:
-                    logger.warning(f"[{label}] responses→chat convert failed: {e}，透传上游原始响应")
-
-            # ── codebuddy 上游只支持流式：非流式请求自动转流式聚合 ──
-            # 上游（copilot.tencent.com）对非流式 chat 返回 11101 "Non-stream chat request
-            # is currently not supported"。检测到该错误时，用 stream:true 重试并聚合 SSE。
-            if (
-                status == 400
-                and '"code":11101' in body_text
-                and target.get("label") == "codebuddy"
-            ):
-                # body_json 可能为 None（passthrough handler 不解析），这里自行解析
-                try:
-                    _agg_body = json.loads(body_bytes.decode("utf-8")) if body_bytes else None
-                except Exception:
-                    _agg_body = None
-                if _agg_body and not _agg_body.get("stream"):
-                    aggregated = await _aggregate_codebuddy_stream(
-                        target, upstream_url, fwd_headers, _agg_body, label
+                    if _req_model:
+                        _bump_model_stats(label, _req_model, "err")
+                    _bump_model_error(label, _req_model, "502_bad_gateway")
+                    stats["passthroughError"] += 1
+                    logger.warning(
+                        _format_err_line(
+                            request_id, _origin, _req_model, status, 502,
+                            "502_bad_gateway", f"responses→chat convert failed: {e}",
+                            ms=(time.monotonic() - _req_start) * 1000,
+                        )
                     )
-                    if aggregated is not None:
-                        if _req_model:
-                            _bump_model_stats(label, _req_model, "ok")
-                        payload = json.dumps(aggregated, ensure_ascii=False).encode("utf-8")
-                        writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n".encode())
-                        writer.write(payload)
-                        await writer.drain()
-                        writer.close(); return
-                    # 聚合失败：继续走下方错误处理（透传上游 400）
-
-            mapped = _map_upstream_error(body_text)
-            if mapped is not None:
-                target_status, err_type = mapped
-                stats["translated429"] += 1
-                if target.get("handler") != "aggregator":
-                    _bump_usage_target(label, "translated429")
-                if _req_model:
-                    _bump_model_stats(label, _req_model, "translated429")
-                _bump_model_error(label, _req_model, "429_rate_limit")
-                logger.info(f"[{label}] translated HTTP {status} → {target_status} ({err_type})")
-                err_payload = json.dumps({
-                    "error": {
-                        "type": err_type,
-                        "message": "Upstream temporarily over capacity.",
-                        "original_status": resp.status_code,
-                    }
-                })
+                    await _write_error_response(
+                        writer,
+                        502,
+                        f"Upstream Responses conversion failed for {label}",
+                        error_type="api_error",
+                        error_code="502_bad_gateway",
+                        protocol="openai",
+                        request_id=request_id,
+                        origin=_origin,
+                        original_status=status,
+                    )
+                    return
                 writer.write(
-                    f"HTTP/1.1 {target_status} {'Too Many Requests' if target_status == 429 else 'Error'}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Retry-After: {_VENDOR_RETRY_AFTER}\r\n"
-                    f"Content-Length: {len(err_payload.encode())}\r\n"
-                    f"\r\n{err_payload}".encode()
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    f"X-Request-Id: {request_id}\r\n"
+                    f"Content-Length: {len(payload)}\r\n\r\n".encode("utf-8")
+                    + payload
                 )
+                write_state["headers_sent"] = True
                 await writer.drain()
                 writer.close()
-            else:
                 if _req_model:
-                    _bump_model_stats(label, _req_model, "ok" if resp.status_code < 400 else "err")
-                if resp.status_code >= 400:
-                    _bump_model_error(label, _req_model, _classify_http_error(resp.status_code))
-                await _write_response(writer, resp, stats=stats, write_state=write_state)
+                    _bump_model_stats(label, _req_model, "ok")
+                    _bump_model_tokens(label, _req_model, normalize_usage(chat_body.get("usage"), source="openai_chat"))
+                stats["passthroughOk"] += 1
+                return
+
+            # 200 伪成功检测（仅对非合法 chat 补全响应触发 _map_upstream_error）
+            _pseudo_status: Optional[int] = None
+            if status == 200:
+                _pseudo = _map_upstream_error(body_text)
+                if _pseudo is not None:
+                    try:
+                        _parsed_ok = json.loads(body_text)
+                    except Exception:
+                        _parsed_ok = None
+                    if not (isinstance(_parsed_ok, dict) and ("choices" in _parsed_ok or "object" in _parsed_ok)):
+                        _pseudo_status = _pseudo[0]
+
+            if status >= 400 or _pseudo_status is not None:
+                _cls_status = _pseudo_status if _pseudo_status is not None else status
+                decision = classify_error(_cls_status, body_text, headers=getattr(resp, "headers", None))
+                if decision.http_status == 429 and status != 429:
+                    stats["translated429"] += 1
+                    if target.get("handler") not in ("aggregator", "systemone"):
+                        _bump_usage_target(label, "translated429")
+                    if _req_model:
+                        _bump_model_stats(label, _req_model, "translated429")
+                else:
+                    stats["passthroughError"] += 1
+                    if _req_model:
+                        _bump_model_stats(label, _req_model, "err")
+                _bump_model_error(label, _req_model, decision.error_code)
+                logger.warning(
+                    _format_err_line(
+                        request_id, _origin, _req_model, status, decision.http_status,
+                        decision.error_code, decision.message,
+                        action=decision.pool_action,
+                        retry_after=decision.retry_after,
+                        ms=(time.monotonic() - _req_start) * 1000,
+                    )
+                )
+                await _write_error_response(
+                    writer,
+                    decision.http_status,
+                    decision.message,
+                    retry_after=decision.retry_after,
+                    error_type=decision.error_type,
+                    error_code=decision.error_code,
+                    protocol="openai",
+                    request_id=request_id,
+                    origin=_origin,
+                    original_status=status,
+                )
+                return
+
+            if _req_model:
+                _bump_model_stats(label, _req_model, "ok")
+                try:
+                    _ok_json = json.loads(body_text)
+                    if isinstance(_ok_json, dict) and isinstance(_ok_json.get("usage"), dict):
+                        _u_src = "anthropic" if "/messages" in path else ("openai_responses" if "/responses" in path else "openai_chat")
+                        _bump_model_tokens(label, _req_model, normalize_usage(_ok_json.get("usage"), source=_u_src))
+                except Exception:
+                    pass
+            await _write_response(
+                writer,
+                resp,
+                stats=stats,
+                write_state=write_state,
+                extra_headers={"X-Request-Id": request_id},
+            )
+        finally:
+            aclose = getattr(resp, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError) as exc:
         stats["passthroughError"] += 1
+        if _req_model:
+            _bump_model_stats(label, _req_model, "err")
         _bump_model_error(label, _req_model, "connect_fail")
-        logger.exception(f"[{label}] upstream connect failed")
+        logger.warning(
+            _format_err_line(
+                request_id, _origin, _req_model, None, 502,
+                "502_bad_gateway", f"{type(exc).__name__}: {exc}",
+                ms=(time.monotonic() - _req_start) * 1000,
+            )
+        )
         if write_state.get("headers_sent"):
-            logger.warning(f"[{label}] stream aborted mid-transfer after headers sent, closing connection: {exc}")
             try:
                 writer.close()
             except Exception:
                 pass
         else:
             try:
-                await _write_error_response(writer, 502, f"Upstream connection failed for {label}")
+                await _write_error_response(
+                    writer, 502, f"Upstream connection failed for {label}",
+                    error_type="api_error", error_code="502_bad_gateway",
+                    protocol="openai", request_id=request_id, origin=_origin,
+                )
             except Exception:
                 pass
     except httpx.ReadTimeout as exc:
         stats["passthroughError"] += 1
+        if _req_model:
+            _bump_model_stats(label, _req_model, "err")
         _bump_model_error(label, _req_model, "read_timeout")
-        logger.exception(f"[{label}] upstream read timeout")
+        logger.warning(
+            _format_err_line(
+                request_id, _origin, _req_model, None, 504,
+                "504_timeout", f"{type(exc).__name__}: {exc}",
+                ms=(time.monotonic() - _req_start) * 1000,
+            )
+        )
         if write_state.get("headers_sent"):
-            logger.warning(f"[{label}] stream aborted mid-transfer after headers sent, closing connection: {exc}")
             try:
                 writer.close()
             except Exception:
                 pass
         else:
             try:
-                await _write_error_response(writer, 504, f"Upstream read timeout for {label}")
+                await _write_error_response(
+                    writer, 504, f"Upstream read timeout for {label}",
+                    error_type="timeout_error", error_code="504_timeout",
+                    protocol="openai", request_id=request_id, origin=_origin,
+                )
             except Exception:
                 pass
     except httpx.RemoteProtocolError as exc:
         stats["passthroughError"] += 1
+        if _req_model:
+            _bump_model_stats(label, _req_model, "err")
         _bump_model_error(label, _req_model, "protocol_error")
-        logger.exception(f"[{label}] upstream protocol error")
+        logger.warning(
+            _format_err_line(
+                request_id, _origin, _req_model, None, 502,
+                "502_bad_gateway", f"{type(exc).__name__}: {exc}",
+                ms=(time.monotonic() - _req_start) * 1000,
+            )
+        )
         if write_state.get("headers_sent"):
-            logger.warning(f"[{label}] stream aborted mid-transfer after headers sent, closing connection: {exc}")
             try:
                 writer.close()
             except Exception:
                 pass
         else:
             try:
-                await _write_error_response(writer, 502, f"Upstream protocol error for {label}")
+                await _write_error_response(
+                    writer, 502, f"Upstream protocol error for {label}",
+                    error_type="api_error", error_code="502_bad_gateway",
+                    protocol="openai", request_id=request_id, origin=_origin,
+                )
             except Exception:
                 pass
-    except (ConnectionResetError, RuntimeError):
-        # 客户端提前断开（写阶段异常，如 RuntimeError: unable to perform operation on <TCPTransport closed=True>）
-        # 此异常发生在写入阶段，headers 已提交或正在提交，二次写无意义 → 仅记录 + 关闭连接
-        logger.warning(f"[{label}] client disconnected mid-transfer, closing connection", exc_info=True)
+    except (ConnectionResetError, RuntimeError) as exc:
+        # 客户端提前断开（写阶段异常，如 TCPTransport closed）→ 单行 warning + 关闭连接
+        logger.warning(
+            _format_err_line(
+                request_id, _origin, _req_model, None, 499,
+                "client_disconnect", f"{type(exc).__name__}: {exc}",
+                ms=(time.monotonic() - _req_start) * 1000,
+            )
+        )
         try:
             writer.close()
         except Exception:
             pass
     except Exception:
         stats["passthroughError"] += 1
+        if _req_model:
+            _bump_model_stats(label, _req_model, "err")
         _bump_model_error(label, _req_model, "internal_error")
-        logger.exception(f"[{label}] target proxy exception")
+        logger.exception(f"[{label}] target proxy exception rid={request_id}")
         if write_state.get("headers_sent"):
             logger.warning(f"[{label}] stream aborted mid-transfer after headers sent, closing connection")
             try:
@@ -1892,7 +2277,11 @@ async def _handle_target_request(reader, writer, target):  # pyright: ignore[rep
                 pass
         else:
             try:
-                await _write_error_response(writer, 503, f"Proxy error for {label}")
+                await _write_error_response(
+                    writer, 503, f"Proxy error for {label}",
+                    error_type="api_error", error_code="503_unavailable",
+                    protocol="openai", request_id=request_id, origin=_origin,
+                )
             except Exception:
                 pass
 
@@ -1920,6 +2309,7 @@ async def _vendor_server(host, port, target):
 
 # Models for Anthropic API requests
 class ContentBlockText(BaseModel):
+    model_config = {"extra": "allow"}
     type: Literal["text"]
     text: str
 
@@ -1931,12 +2321,26 @@ class ContentBlockThinking(BaseModel):
     signature: Optional[str] = None
 
 
+class ContentBlockRedactedThinking(BaseModel):
+    model_config = {"extra": "allow"}
+    type: Literal["redacted_thinking"]
+    data: Optional[str] = None
+
+
+class ContentBlockDocument(BaseModel):
+    model_config = {"extra": "allow"}
+    type: Literal["document"]
+    source: Optional[Dict[str, Any]] = None
+
+
 class ContentBlockImage(BaseModel):
+    model_config = {"extra": "allow"}
     type: Literal["image"]
     source: Dict[str, Any]
 
 
 class ContentBlockToolUse(BaseModel):
+    model_config = {"extra": "allow"}
     type: Literal["tool_use"]
     id: str
     name: str
@@ -1944,17 +2348,20 @@ class ContentBlockToolUse(BaseModel):
 
 
 class ContentBlockToolResult(BaseModel):
+    model_config = {"extra": "allow"}
     type: Literal["tool_result"]
     tool_use_id: str
     content: Union[str, List[Dict[str, Any]], Dict[str, Any], List[Any], Any]
 
 
 class SystemContent(BaseModel):
+    model_config = {"extra": "allow"}
     type: Literal["text"]
     text: str
 
 
 class Message(BaseModel):
+    model_config = {"extra": "allow"}
     role: Literal["user", "assistant", "system"]
     content: Union[
         str,
@@ -1962,15 +2369,19 @@ class Message(BaseModel):
             Union[
                 ContentBlockText,
                 ContentBlockThinking,
+                ContentBlockRedactedThinking,
+                ContentBlockDocument,
                 ContentBlockImage,
                 ContentBlockToolUse,
                 ContentBlockToolResult,
+                Dict[str, Any],
             ]
         ],
     ]
 
 
 class Tool(BaseModel):
+    model_config = {"extra": "allow"}
     name: str
     description: Optional[str] = None
     input_schema: Dict[str, Any] = {}
@@ -1985,16 +2396,16 @@ class ThinkingConfig(BaseModel):
     budget_tokens: Optional[int] = None
 
     @model_validator(mode="after")
-    def normalize_thinking_config(cls, m):
+    def normalize_thinking_config(self):
         # 客户端可能发 {"type": "adaptive"} 或 {"type": "enabled", "budget_tokens": N}
         # 统一转成 enabled bool
-        if m.type == "adaptive":
-            m.enabled = True
-        elif m.type == "enabled":
-            m.enabled = True
-        elif m.type == "disabled":
-            m.enabled = False
-        return m
+        if self.type == "adaptive":
+            self.enabled = True
+        elif self.type == "enabled":
+            self.enabled = True
+        elif self.type == "disabled":
+            self.enabled = False
+        return self
 
 
 class MessagesRequest(BaseModel):
@@ -2002,16 +2413,17 @@ class MessagesRequest(BaseModel):
     model: str
     max_tokens: int
     messages: List[Message]
-    system: Optional[Union[str, List[SystemContent]]] = None
+    system: Optional[Union[str, List[Union[SystemContent, Dict[str, Any]]]]] = None
     stop_sequences: Optional[List[str]] = None
     stream: Optional[bool] = False
-    temperature: Optional[float] = 1.0
+    temperature: Optional[float] = None
     top_p: Optional[float] = None
     top_k: Optional[int] = None
     metadata: Optional[Dict[str, Any]] = None
     tools: Optional[List[Tool]] = None
     tool_choice: Optional[Dict[str, Any]] = None
     thinking: Optional[ThinkingConfig] = None
+    output_config: Optional[Dict[str, Any]] = None
     original_model: Optional[str] = None  # Will store the original model name
     cache_control: Optional[Dict[str, Any]] = None
 
@@ -2024,9 +2436,10 @@ class MessagesRequest(BaseModel):
 
 
 class TokenCountRequest(BaseModel):
+    model_config = {"extra": "allow"}
     model: str
     messages: List[Message]
-    system: Optional[Union[str, List[SystemContent]]] = None
+    system: Optional[Union[str, List[Union[SystemContent, Dict[str, Any]]]]] = None
     tools: Optional[List[Tool]] = None
     thinking: Optional[ThinkingConfig] = None
     tool_choice: Optional[Dict[str, Any]] = None
@@ -2162,11 +2575,14 @@ def _sanitize_for_log(obj, max_str_len: int = 2000):
         return "<unserializable>"
 
 
-def _request_id_from_headers(request: Optional[Request] = None) -> str:
-    if request is None:
-        return f"req_{uuid.uuid4().hex[:12]}"
-    rid = request.headers.get("x-request-id") or request.headers.get("x-correlation-id")
-    return rid or f"req_{uuid.uuid4().hex[:12]}"
+def _scan_embedded_anthropic_error(text: str) -> Optional[Tuple[int, str, str]]:
+    """扫描 Anthropic SSE 文本中的结构化 event: error 帧，未命中返回 None。"""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    for frame in normalized.split("\n\n"):
+        res = _guard_anthropic_sse_error_frame(frame)
+        if res is not None:
+            return res
+    return None
 
 
 def _log_exception(event: str, exc: Exception, context: Optional[Dict[str, Any]] = None):
@@ -2199,9 +2615,9 @@ def _log_exception(event: str, exc: Exception, context: Optional[Dict[str, Any]]
 
 @app.post("/v1/messages")
 async def create_message(request: MessagesRequest, raw_request: Request):
-    request_id = _request_id_from_headers(raw_request)
+    request_id = _get_or_create_request_id(dict(raw_request.headers.items()))
     original_model = request.model if hasattr(request, "model") else "unknown"
-    litellm_request = {}
+    _req_start = time.monotonic()
     try:
         # print the body here
         body = await raw_request.body()
@@ -2236,6 +2652,11 @@ async def create_message(request: MessagesRequest, raw_request: Request):
             _fwd_port = int(mapped["port"])
             _downstream_protocol = mapped.get("protocol", "openai")
             _is_stream = bool(body_json.get("stream", False))
+            # 统计/重试标签：两条下游分支（messages 透传 / chat 翻译）都要用，
+            # 必须在分派前解析。此前只在 messages 分支内赋值，走 chat 翻译分支时
+            # _label 未绑定 → UnboundLocalError → /v1/messages 恒 500。
+            _anth_t = _cfg._get_anthropic_target(_MODELS_CFG)
+            _label = str(_anth_t.get("label") if _anth_t and _anth_t.get("label") else "8081")
 
             if _downstream_protocol == "messages":
                 # 下游已是 Anthropic /v1/messages 协议，跳过翻译，原样透传。
@@ -2252,187 +2673,323 @@ async def create_message(request: MessagesRequest, raw_request: Request):
                 _messages_profile = (
                     _profile_target.get("messagesProfile") if _profile_target else None
                 )
-                _passthrough_body = filter_messages_request(body_json, profile=_messages_profile)
+                _hdr_effort = resolve_header_effort(dict(raw_request.headers.items()))
+                if _hdr_effort is not None:
+                    _body_for_filter = dict(body_json)
+                    _existing_oc = _body_for_filter.get("output_config")
+                    _oc = dict(_existing_oc) if isinstance(_existing_oc, dict) else {}
+                    _oc["effort"] = _hdr_effort
+                    _body_for_filter["output_config"] = _oc
+                else:
+                    _body_for_filter = body_json
+                _passthrough_body = filter_messages_request(_body_for_filter, profile=_messages_profile)
                 _passthrough_body["model"] = mapped["model"]
-                _passthrough_payload = json.dumps(_passthrough_body).encode("utf-8")
-                # #2 鉴权注入：复用与 OpenAI 分支一致的 _resolve_auth —— target 配置了
-                # apikey/apikeyEnv 时注入目标凭据（覆盖客户端传入），使 passthrough messages
-                # 分支也能对接真实外部 Anthropic 兼容端点，而非仅限本地回环 + dummy key。
+                _passthrough_payload = json.dumps(_passthrough_body, ensure_ascii=False).encode("utf-8")
+                # #2 鉴权注入：复用与 OpenAI 分支一致的 _resolve_auth —— 合并 _profile_target
+                # （_TARGETS 中承载 secretRef/apikeyEnv）与 mapped（models[].target）的凭据字段，
+                # 防止客户端传入的 dummy x-api-key/cookie 泄露到上游。
+                _auth_target = None
+                if _profile_target and mapped:
+                    _auth_target = {**mapped, **_profile_target}
+                    for _ck in ("apikey", "apikeyEnv", "secretRef"):
+                        if not _auth_target.get(_ck) and mapped.get(_ck):
+                            _auth_target[_ck] = mapped[_ck]
+                else:
+                    _auth_target = _profile_target or mapped
                 _fwd_headers = {
                     "content-type": "application/json",
                     "host": f"127.0.0.1:{_fwd_port}",
                 }
-                _fwd_headers.update(_resolve_auth(raw_request.headers, target=mapped))
+                _fwd_headers.update(_resolve_auth(raw_request.headers, target=_auth_target))
                 _fwd_headers["host"] = f"127.0.0.1:{_fwd_port}"  # 保持指向下游本地端口
                 # 失败闭合 + 大小写归一：target 解析出凭据时，剔除客户端携带的安全字段
                 # （authorization 任意大小写 / x-api-key / cookie），仅保留 _resolve_auth 注入的
                 # 目标 authorization，防止伪造凭据泄露到上游；无凭据则原样透传，保持旧行为。
-                _resolved_cred = bool(mapped) and bool(
-                    mapped.get("apikey")
-                    or (mapped.get("apikeyEnv") and os.environ.get(mapped["apikeyEnv"], ""))
+                _resolved_cred = bool(_auth_target) and bool(
+                    _auth_target.get("apikey")
+                    or (_auth_target.get("apikeyEnv") and os.environ.get(_auth_target["apikeyEnv"], ""))
+                    or (_auth_target.get("secretRef") and _cfg.resolve_secret(_auth_target, _SECRETS))
                 )
                 if _resolved_cred:
                     for _sec in ("authorization", "x-api-key", "cookie"):
                         for _k in [k for k in _fwd_headers if k.lower() == _sec and k != "authorization"]:
                             del _fwd_headers[_k]
-                _anth_t = _cfg._get_anthropic_target(_MODELS_CFG)
-                _label = str(_anth_t.get("label") if _anth_t and _anth_t.get("label") else "8081")
-                async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0), trust_env=False) as client:
-                    _req = client.build_request("POST", f"http://127.0.0.1:{_fwd_port}/v1/messages", headers=_fwd_headers, content=_passthrough_payload)
-                    _resp = await _retry_upstream_send(client, req=_req, stream=_is_stream, label=_label)
-                    if _is_stream:
-                        # #4 流式错误兜底：若上游非 2xx，转成 Anthropic 错误 JSON 而非透传原始错误体，避免客户端解析失败。
-                        if _resp.status_code >= 400:
-                            _err_body = b""
-                            try:
-                                async for _c in _resp.aiter_bytes():
-                                    _err_body += _c
-                            finally:
-                                await _resp.aclose()
-                            _err_text = _err_body.decode("utf-8", "replace")
-                            # #7 复用 _map_upstream_error：与非流式路径同等质量的错误标准化
-                            # （429/限流/认证/权限/过载等 → 标准 Anthropic error.type + 目标状态码）。
-                            _mapped_err = _map_upstream_error(_err_text)
-                            if _mapped_err is not None:
-                                _tgt_status, _err_type = _mapped_err
-                                _bump_model_stats(_label, mapped["model"], "translated429")
-                                return JSONResponse(
-                                    content={
-                                        "type": "error",
-                                        "error": {
-                                            "type": _err_type,
-                                            "message": "Upstream temporarily over capacity.",
-                                            "original_status": _resp.status_code,
-                                        },
-                                    },
-                                    status_code=_tgt_status,
-                                    headers={"Retry-After": str(_VENDOR_RETRY_AFTER)},
-                                )
-                            # 未命中映射表：保留原状态码，尽量透传上游原始错误信封
-                            try:
-                                _upstream_err = json.loads(_err_text)
-                                _err_type = _upstream_err.get("type", "api_error")
-                                _err_msg = _upstream_err.get("error", {}).get("message", str(_upstream_err))
-                            except Exception:
-                                _err_type = "api_error"
-                                _err_msg = f"upstream messages error (status {_resp.status_code})"
-                            _bump_model_stats(_label, mapped["model"], "err")
-                            return JSONResponse(
-                                content={"type": "error", "error": {"type": _err_type, "message": _err_msg}},
-                                status_code=_resp.status_code,
-                            )
-                        # #1 流式正常路径：先在 async with 内读完所有字节再 yield（避免 client 关闭后迭代报 ReadError）
-                        _raw_chunks: list[bytes] = []
+                for _k in [k for k in _fwd_headers if k.lower() == "x-request-id"]:
+                    del _fwd_headers[_k]
+                _fwd_headers["x-request-id"] = request_id
+                client = await get_http_client()
+                _req = client.build_request(
+                    "POST",
+                    f"http://127.0.0.1:{_fwd_port}/v1/messages",
+                    headers=_fwd_headers,
+                    content=_passthrough_payload,
+                    timeout=_TARGET_HTTPX_TIMEOUT,
+                )
+                _resp = await _retry_upstream_send(client, req=_req, stream=_is_stream, label=_label)
+                if _is_stream:
+                    # #4 流式错误兜底：若上游非 2xx，走统一 ErrorDecision 转成 Anthropic 错误信封
+                    if _resp.status_code >= 400:
+                        _err_body = b""
                         try:
-                            async for chunk in _resp.aiter_bytes():
-                                _raw_chunks.append(chunk)
+                            async for _c in _resp.aiter_bytes():
+                                _err_body += _c
                         finally:
                             await _resp.aclose()
-                        # #7 检测"上游 200 但 SSE 内嵌 event: error 帧"的伪装成功响应。
-                        # 逐帧扫描（SSE 帧以空行分隔），只对形如 `event: error` + 合法
-                        # error 信封的帧判定为错误；任何解析失败/结构不符一律 continue，
-                        # 绝不中断流（fail-open 规则，镜像 anthropic_stream_convert.py:185-186）。
-                        _full_bytes = b"".join(_raw_chunks)
-                        # #8 config-gated 守护（默认关闭，见 ANTHROPIC_SSE_ERROR_GUARD_ENABLED）：
-                        # 用 _guard_anthropic_sse_stream（非 normalizeSse——那是 OpenAI 帧改写，
-                        # 结构上不适用于 Anthropic 帧）在 #7 既有检测之前额外扫描一遍，兼顾
-                        # 畸形终止帧（无标准 error 信封但命中 T6 广化后的 vendor 错误特征表）。
-                        # 关闭时（默认）不执行，行为与开发本开关前完全一致。
-                        if ANTHROPIC_SSE_ERROR_GUARD_ENABLED:
-                            _guard_result = _guard_anthropic_sse_stream(_full_bytes)
-                            if _guard_result is not None:
-                                _g_status, _g_type, _g_msg = _guard_result
-                                _bump_model_stats(_label, mapped["model"], "err")
-                                return JSONResponse(
-                                    content={"type": "error", "error": {"type": _g_type, "message": _g_msg}},
-                                    status_code=_g_status,
-                                )
-                        _embedded_err: Optional[Tuple[int, str, str]] = None
-                        try:
-                            _full_text = _full_bytes.decode("utf-8")
-                        except Exception:
-                            _full_text = None
-                        if _full_text is not None:
-                            for _frame in _full_text.split("\n\n"):
-                                if "event: error" not in _frame and "event:error" not in _frame:
-                                    continue
-                                _data_line = None
-                                for _line in _frame.splitlines():
-                                    if _line.startswith("data:"):
-                                        _data_line = _line[len("data:"):].strip()
-                                        break
-                                if not _data_line:
-                                    continue
-                                try:
-                                    _err_obj = json.loads(_data_line)
-                                except json.JSONDecodeError:
-                                    # 解析失败绝不中断流：不是可识别的 error 信封，继续扫描/透传
-                                    continue
-                                if not isinstance(_err_obj, dict):
-                                    continue
-                                _err_detail = _err_obj.get("error")
-                                if not isinstance(_err_detail, dict):
-                                    continue
-                                _e_type = _err_detail.get("type", "api_error")
-                                _e_msg = _err_detail.get("message", "embedded SSE error")
-                                _e_status = _ANTHROPIC_ERR_TYPE_TO_STATUS.get(_e_type, 500)
-                                _embedded_err = (_e_status, _e_type, _e_msg)
-                                break
-                        if _embedded_err is not None:
-                            _e_status, _e_type, _e_msg = _embedded_err
-                            _bump_model_stats(_label, mapped["model"], "err")
-                            return JSONResponse(
-                                content={"type": "error", "error": {"type": _e_type, "message": _e_msg}},
-                                status_code=_e_status,
+                        _err_text = _err_body.decode("utf-8", "replace")
+                        decision = classify_error(_resp.status_code, _err_text, headers=getattr(_resp, "headers", None))
+                        _is_t429 = decision.http_status == 429 and _resp.status_code != 429
+                        _bump_model_stats(_label, mapped["model"], "translated429" if _is_t429 else "err")
+                        _bump_model_error(_label, mapped["model"], decision.error_code)
+                        logger.warning(
+                            _format_err_line(
+                                request_id, "anthropic:8081", mapped["model"],
+                                _resp.status_code, decision.http_status,
+                                decision.error_code, decision.message,
+                                action=decision.pool_action,
+                                retry_after=decision.retry_after,
+                                ms=(time.monotonic() - _req_start) * 1000,
                             )
-                        async def _passthrough_stream():
-                            for c in _raw_chunks:
-                                yield c
-                        _bump_model_stats(_label, mapped["model"], "ok")
-                        return StreamingResponse(_passthrough_stream(), media_type="text/event-stream", status_code=_resp.status_code)
-                    # 非流式
-                    _body_bytes = await _resp.aread()
-                    if _resp.status_code >= 400:
-                        # #1 非流式错误标准化：复用 openai 分支的 _map_upstream_error 翻译 429 等
-                        mapped_err = _map_upstream_error(_body_bytes.decode("utf-8", "replace"))
-                        if mapped_err is not None:
-                            _tgt_status, _err_type = mapped_err
-                            _bump_model_stats(_label, mapped["model"], "translated429")
-                            return JSONResponse(
-                                content={
-                                    "error": {
-                                        "type": _err_type,
-                                        "message": "Upstream temporarily over capacity.",
-                                        "original_status": _resp.status_code,
-                                    }
-                                },
-                                status_code=_tgt_status,
-                                headers={"Retry-After": str(_VENDOR_RETRY_AFTER)},
-                            )
-                        # 非 429 等：透传上游错误（保持 Anthropic 格式）
-                        _bump_model_stats(_label, mapped["model"], "err")
-                        try:
-                            _downstream_resp = json.loads(_body_bytes.decode("utf-8"))
-                        except Exception:
-                            return JSONResponse(content={"error": {"type": "proxy_error", "message": "upstream invalid response"}}, status_code=502)
-                        return JSONResponse(content=_downstream_resp, status_code=_resp.status_code)
-                    # 成功 2xx
-                    _bump_model_stats(_label, mapped["model"], "ok")
+                        )
+                        return _anthropic_decision_response(
+                            decision,
+                            request_id=request_id,
+                            origin="anthropic:8081",
+                            original_status=_resp.status_code,
+                        )
+                    # #1 流式正常路径：有界窥视（CRLF 归一 + 非 SSE 200 JSON 错误拦截 + 收到
+                    # message_start/content_block_start/ping 后短窗口即刷新，不长期阻塞等 content_block_delta）。
+                    _PEEK_LIMIT = 65536
+                    _PEEK_READ_TIMEOUT = 5.0
+                    _PEEK_FOLLOWUP_TIMEOUT = 0.05
+                    _aiter = _resp.aiter_bytes().__aiter__()
+                    _peek_buf = bytearray()
+                    _stream_exhausted = False
+                    _peek_err: Optional[Tuple[int, str, str]] = None
+                    _pending_next_task = None
+                    _saw_sse_header_event = False
                     try:
-                        _downstream_resp = json.loads(_body_bytes.decode("utf-8"))
+                        while len(_peek_buf) < _PEEK_LIMIT:
+                            _wait_t = _PEEK_FOLLOWUP_TIMEOUT if _saw_sse_header_event else _PEEK_READ_TIMEOUT
+                            _next_task = asyncio.ensure_future(_aiter.__anext__())
+                            _done, _ = await asyncio.wait({_next_task}, timeout=_wait_t)
+                            if not _done:
+                                if _saw_sse_header_event:
+                                    _pending_next_task = _next_task
+                                    break
+                                _next_task.cancel()
+                                try:
+                                    await _next_task
+                                except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                                    pass
+                                await _resp.aclose()
+                                _bump_model_stats(_label, mapped["model"], "err")
+                                _bump_model_error(_label, mapped["model"], "504_timeout")
+                                return _anthropic_error_response(
+                                    504,
+                                    "timeout_error",
+                                    "Upstream stream peek timeout",
+                                    request_id=request_id,
+                                    origin="anthropic:8081",
+                                    error_code="504_timeout",
+                                )
+                            try:
+                                chunk = _next_task.result()
+                            except StopAsyncIteration:
+                                _stream_exhausted = True
+                                break
+                            if not chunk:
+                                continue
+                            _peek_buf.extend(chunk)
+                            _peek_text = _peek_buf.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                            _stripped_peek = _peek_text.lstrip()
+                            if _stripped_peek.startswith("{") and "event:" not in _peek_text and "data:" not in _peek_text:
+                                _json_err = _parse_json_error_envelope(_stripped_peek)
+                                if _json_err is not None:
+                                    _peek_err = _json_err
+                                    break
+                            if "\n\n" not in _peek_text:
+                                continue
+                            if ANTHROPIC_SSE_ERROR_GUARD_ENABLED:
+                                _guard_result = _guard_anthropic_sse_stream(bytes(_peek_buf))
+                                if _guard_result is not None:
+                                    _peek_err = _guard_result
+                                    break
+                            _peek_err = _scan_embedded_anthropic_error(_peek_text)
+                            if _peek_err is not None:
+                                break
+                            if '"content_block_delta"' in _peek_text or "event: content_block_delta" in _peek_text:
+                                break
+                            if (
+                                '"message_start"' in _peek_text
+                                or "event: message_start" in _peek_text
+                                or '"content_block_start"' in _peek_text
+                                or "event: content_block_start" in _peek_text
+                                or '"ping"' in _peek_text
+                                or "event: ping" in _peek_text
+                            ):
+                                _saw_sse_header_event = True
+                        if _peek_err is None and _peek_buf:
+                            _peek_text_final = _peek_buf.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                            _stripped_final = _peek_text_final.lstrip()
+                            if _stripped_final.startswith("{") and "event:" not in _peek_text_final and "data:" not in _peek_text_final:
+                                _peek_err = _parse_json_error_envelope(_stripped_final)
+                            if _peek_err is None and ANTHROPIC_SSE_ERROR_GUARD_ENABLED:
+                                _peek_err = _guard_anthropic_sse_stream(bytes(_peek_buf))
+                            if _peek_err is None:
+                                _peek_err = _scan_embedded_anthropic_error(_peek_text_final)
                     except Exception:
-                        return JSONResponse(content={"error": {"type": "proxy_error", "message": "upstream invalid response"}}, status_code=502)
-                    return JSONResponse(content=_downstream_resp, status_code=_resp.status_code)
+                        if _pending_next_task is not None and not _pending_next_task.done():
+                            _pending_next_task.cancel()
+                        await _resp.aclose()
+                        raise
+                    if _peek_err is not None:
+                        if _pending_next_task is not None and not _pending_next_task.done():
+                            _pending_next_task.cancel()
+                        await _resp.aclose()
+                        _e_status, _e_type, _e_msg = _peek_err
+                        _e_cls = classify_error(_e_status, _e_msg).error_code
+                        _bump_model_stats(_label, mapped["model"], "err")
+                        _bump_model_error(_label, mapped["model"], _e_cls)
+                        logger.warning(
+                            _format_err_line(
+                                request_id, "anthropic:8081", mapped["model"],
+                                _resp.status_code, _e_status, _e_cls, _e_msg,
+                                ms=(time.monotonic() - _req_start) * 1000,
+                            )
+                        )
+                        if _e_cls == "context_length_exceeded" or _has_context_length_phrase(_e_msg, _e_msg):
+                            if not _e_msg.lower().startswith("prompt is too long"):
+                                _e_msg = f"prompt is too long: {_e_msg}"
+                        return _anthropic_error_response(
+                            _e_status,
+                            _e_type,
+                            _e_msg,
+                            request_id=request_id,
+                            origin="anthropic:8081",
+                            error_code=_e_cls,
+                            original_status=_resp.status_code,
+                        )
+
+                    async def _passthrough_stream():
+                        _stream_eof_sentinel = object()
+                        try:
+                            if _peek_buf:
+                                yield bytes(_peek_buf)
+                            _pending_ended = False
+                            if _pending_next_task is not None:
+                                try:
+                                    _first_pending = await _pending_next_task
+                                except StopAsyncIteration:
+                                    _first_pending = _stream_eof_sentinel
+                                if _first_pending is _stream_eof_sentinel:
+                                    _pending_ended = True
+                                elif _first_pending:
+                                    yield _first_pending
+                            if not _stream_exhausted and not _pending_ended:
+                                while True:
+                                    try:
+                                        _next_chunk = await _aiter.__anext__()
+                                    except StopAsyncIteration:
+                                        break
+                                    if _next_chunk:
+                                        yield _next_chunk
+                        finally:
+                            if _pending_next_task is not None and not _pending_next_task.done():
+                                _pending_next_task.cancel()
+                            await _resp.aclose()
+
+                    _bump_model_stats(_label, mapped["model"], "ok")
+                    return StreamingResponse(
+                        _passthrough_stream(),
+                        media_type="text/event-stream",
+                        status_code=_resp.status_code,
+                        headers={"X-Request-Id": request_id},
+                    )
+                # 非流式
+                try:
+                    _body_bytes = await _resp.aread()
+                finally:
+                    await _resp.aclose()
+                if _resp.status_code >= 400:
+                    _err_text = _body_bytes.decode("utf-8", "replace")
+                    decision = classify_error(_resp.status_code, _err_text, headers=getattr(_resp, "headers", None))
+                    _is_t429 = decision.http_status == 429 and _resp.status_code != 429
+                    _bump_model_stats(_label, mapped["model"], "translated429" if _is_t429 else "err")
+                    _bump_model_error(_label, mapped["model"], decision.error_code)
+                    logger.warning(
+                        _format_err_line(
+                            request_id, "anthropic:8081", mapped["model"],
+                            _resp.status_code, decision.http_status,
+                            decision.error_code, decision.message,
+                            action=decision.pool_action,
+                            retry_after=decision.retry_after,
+                            ms=(time.monotonic() - _req_start) * 1000,
+                        )
+                    )
+                    return _anthropic_decision_response(
+                        decision,
+                        request_id=request_id,
+                        origin="anthropic:8081",
+                        original_status=_resp.status_code,
+                    )
+                # 成功 2xx
+                try:
+                    _downstream_resp = json.loads(_body_bytes.decode("utf-8"))
+                except Exception:
+                    _bump_model_stats(_label, mapped["model"], "err")
+                    _bump_model_error(_label, mapped["model"], "502_bad_gateway")
+                    return _anthropic_error_response(
+                        502,
+                        "proxy_error",
+                        "upstream invalid response",
+                        request_id=request_id,
+                        origin="anthropic:8081",
+                        error_code="502_bad_gateway",
+                    )
+                _bump_model_stats(_label, mapped["model"], "ok")
+                if isinstance(_downstream_resp, dict):
+                    _bump_model_tokens(
+                        _label,
+                        mapped["model"],
+                        normalize_usage(_downstream_resp.get("usage"), source="anthropic"),
+                    )
+                return JSONResponse(
+                    content=_downstream_resp,
+                    status_code=_resp.status_code,
+                    headers={"X-Request-Id": request_id},
+                )
 
             from anthropic_convert import convert_anthropic_request_to_openai, convert_openai_response_to_anthropic
             logger.info(f"🔀 [8081] route: {original_model} → 127.0.0.1:{_fwd_port}/v1/chat/completions model={mapped['model']}")
-            openai_body = convert_anthropic_request_to_openai(body_json)
+            _fwd_target = next((t for t in _TARGETS if t.get("listenPort") == _fwd_port), None)
+            _responses_models = (_fwd_target or {}).get("responsesModels") or []
+            _mapped_model_name = str(mapped["model"])
+            _mapped_model_lower = _mapped_model_name.lower().rsplit("/", 1)[-1]
+            _model_is_reasoning = (
+                _mapped_model_name in _responses_models
+                or _mapped_model_lower.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
+            )
+            _hdr_effort = resolve_header_effort(dict(raw_request.headers))
+            if _hdr_effort is not None:
+                _body_for_convert = dict(body_json)
+                _existing_oc = _body_for_convert.get("output_config")
+                _oc = dict(_existing_oc) if isinstance(_existing_oc, dict) else {}
+                _oc["effort"] = _hdr_effort
+                _body_for_convert["output_config"] = _oc
+            else:
+                _body_for_convert = body_json
+            openai_body = convert_anthropic_request_to_openai(
+                _body_for_convert,
+                target_profile=(_fwd_target or {}).get("messagesProfile"),
+                model_is_reasoning=_model_is_reasoning,
+            )
             openai_body["model"] = mapped["model"]
-            openai_payload = json.dumps(openai_body).encode("utf-8")
+            openai_payload = json.dumps(openai_body, ensure_ascii=False).encode("utf-8")
             _fwd_headers = {
                 "content-type": "application/json",
                 "host": f"127.0.0.1:{_fwd_port}",
                 "content-length": str(len(openai_payload)),
+                "x-request-id": request_id,
             }
             if raw_request.headers.get("authorization"):
                 _fwd_headers["authorization"] = raw_request.headers["authorization"]
@@ -2440,62 +2997,154 @@ async def create_message(request: MessagesRequest, raw_request: Request):
                 _fwd_headers["x-api-key"] = raw_request.headers["x-api-key"]
             if raw_request.headers.get("x-session-id"):
                 _fwd_headers["x-session-id"] = raw_request.headers["x-session-id"]
-            async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0), trust_env=False) as client:
-                _req = client.build_request("POST", f"http://127.0.0.1:{_fwd_port}/v1/chat/completions", headers=_fwd_headers, content=openai_payload)
-                _resp = await _retry_upstream_send(client, req=_req, stream=_is_stream, label=_label)
-                if _is_stream:
-                    # 注意：必须在此 async with 块内完成全部字节读取——StreamingResponse
-                    # 返回后 async with 立即退出（client 关闭），生成器若在外部迭代
-                    # _resp 会 ReadError。故此处先收集全部 data 行，再转 Anthropic SSE。
-                    from anthropic_stream_convert import convert_openai_sse_to_anthropic
-                    line_buf = _SseLineBuffer()
-                    data_lines: list = []
+            else:
+                _meta = body_json.get("metadata") if isinstance(body_json, dict) else None
+                _uid = _meta.get("user_id") if isinstance(_meta, dict) else None
+                if isinstance(_uid, str) and _uid:
+                    _fwd_headers["x-session-id"] = (
+                        _uid if len(_uid) <= 64 else hashlib.sha256(_uid.encode("utf-8")).hexdigest()
+                    )
+            if raw_request.headers.get("x-conversation-id"):
+                _fwd_headers["x-conversation-id"] = raw_request.headers["x-conversation-id"]
+            if raw_request.headers.get("x-opencode-session"):
+                _fwd_headers["x-opencode-session"] = raw_request.headers["x-opencode-session"]
+            client = await get_http_client()
+            _req = client.build_request(
+                "POST",
+                f"http://127.0.0.1:{_fwd_port}/v1/chat/completions",
+                headers=_fwd_headers,
+                content=openai_payload,
+                timeout=_TARGET_HTTPX_TIMEOUT,
+            )
+            _resp = await _retry_upstream_send(client, req=_req, stream=_is_stream, label=_label)
+            if _is_stream:
+                if _resp.status_code >= 400:
+                    _err_body = b""
                     try:
-                        async for chunk in _resp.aiter_bytes():
-                            for line in line_buf.feed(chunk):
-                                # 只取 data: 载荷行（event: / 空行丢弃），喂转换器
-                                if line.startswith(b"data:"):
-                                    data_lines.append(line[5:].strip().decode("utf-8", errors="replace"))
+                        async for _c in _resp.aiter_bytes():
+                            _err_body += _c
                     finally:
                         await _resp.aclose()
-                    # 流结束吐残留（无末尾 \n 的最后一行，防御性透传）
-                    tail = line_buf.flush()
-                    if tail and tail.startswith(b"data:"):
-                        data_lines.append(tail[5:].strip().decode("utf-8", errors="replace"))
-                    # 转换 + 输出 Anthropic SSE（转换器内部处理 [DONE] 哨兵）
-                    _anthropic_frames = list(convert_openai_sse_to_anthropic(data_lines, original_model))
-
-                    async def _models_stream():
-                        for frame in _anthropic_frames:
-                            yield frame
-                    return StreamingResponse(_models_stream(), media_type="text/event-stream")
-                _body_bytes = await _resp.aread()
-                try:
-                    _openai_resp = json.loads(_body_bytes.decode("utf-8"))
-                except Exception:
-                    return JSONResponse(content={"error": {"type": "proxy_error", "message": "upstream invalid response"}}, status_code=502)
-                if _resp.status_code >= 400:
-                    # 与 _handle_target_request 统一：先经 _map_upstream_error 识别限流特征
-                    # （翻译为标准 429 + rate_limit_error，让客户端按标准错误重试/降级），
-                    # 未命中再原样透传上游错误体与状态码。
-                    mapped_err = _map_upstream_error(_body_bytes.decode("utf-8", "replace"))
-                    if mapped_err is not None:
-                        _tgt_status, _err_type = mapped_err
-                        logger.info(f"[/v1/messages] translated HTTP {_resp.status_code} → {_tgt_status} ({_err_type})")
-                        return JSONResponse(
-                            content={
-                                "error": {
-                                    "type": _err_type,
-                                    "message": "Upstream temporarily over capacity.",
-                                    "original_status": _resp.status_code,
-                                }
-                            },
-                            status_code=_tgt_status,
-                            headers={"Retry-After": str(_VENDOR_RETRY_AFTER)},
+                    _err_text = _err_body.decode("utf-8", "replace")
+                    decision = classify_error(_resp.status_code, _err_text, headers=getattr(_resp, "headers", None))
+                    _is_t429 = decision.http_status == 429 and _resp.status_code != 429
+                    _bump_model_stats(_label, mapped["model"], "translated429" if _is_t429 else "err")
+                    _bump_model_error(_label, mapped["model"], decision.error_code)
+                    logger.warning(
+                        _format_err_line(
+                            request_id, "anthropic:8081", mapped["model"],
+                            _resp.status_code, decision.http_status,
+                            decision.error_code, decision.message,
+                            action=decision.pool_action,
+                            retry_after=decision.retry_after,
+                            ms=(time.monotonic() - _req_start) * 1000,
                         )
-                    return JSONResponse(content=_openai_resp, status_code=_resp.status_code)
-                _anthropic_resp = convert_openai_response_to_anthropic(_openai_resp, original_model)
-                return JSONResponse(content=_anthropic_resp, status_code=_resp.status_code)
+                    )
+                    return _anthropic_decision_response(
+                        decision,
+                        request_id=request_id,
+                        origin="anthropic:8081",
+                        original_status=_resp.status_code,
+                    )
+
+                from anthropic_stream_convert import OpenAIStreamToAnthropicConverter
+
+                async def _models_stream():
+                    converter = OpenAIStreamToAnthropicConverter(original_model)
+                    line_buf = _SseLineBuffer(normalize_crlf=True)
+                    _stream_failed = False
+                    try:
+                        for frame in converter.start():
+                            yield frame
+                        async for chunk in _resp.aiter_bytes():
+                            for line in line_buf.feed(chunk):
+                                if line.startswith(b"data:"):
+                                    for frame in converter.feed_data_line(
+                                        line[5:].strip().decode("utf-8", errors="replace")
+                                    ):
+                                        yield frame
+                                    if converter.done:
+                                        break
+                            if converter.done:
+                                break
+                        if not converter.done:
+                            tail = line_buf.flush()
+                            if tail and tail.startswith(b"data:"):
+                                for frame in converter.feed_data_line(
+                                    tail[5:].strip().decode("utf-8", errors="replace")
+                                ):
+                                    yield frame
+                        for frame in converter.finish():
+                            yield frame
+                    except Exception:
+                        _stream_failed = True
+                        raise
+                    finally:
+                        await _resp.aclose()
+                        if _stream_failed or converter.emitted_error:
+                            _bump_model_stats(_label, mapped["model"], "err")
+                            _bump_model_error(_label, mapped["model"], "stream_error")
+                        else:
+                            _bump_model_stats(_label, mapped["model"], "ok")
+                            _bump_model_tokens(_label, mapped["model"], converter.last_usage)
+
+                return StreamingResponse(
+                    _models_stream(),
+                    media_type="text/event-stream",
+                    headers={"X-Request-Id": request_id},
+                )
+            try:
+                _body_bytes = await _resp.aread()
+            finally:
+                await _resp.aclose()
+            if _resp.status_code >= 400:
+                _err_text = _body_bytes.decode("utf-8", "replace")
+                decision = classify_error(_resp.status_code, _err_text, headers=getattr(_resp, "headers", None))
+                _is_t429 = decision.http_status == 429 and _resp.status_code != 429
+                _bump_model_stats(_label, mapped["model"], "translated429" if _is_t429 else "err")
+                _bump_model_error(_label, mapped["model"], decision.error_code)
+                logger.warning(
+                    _format_err_line(
+                        request_id, "anthropic:8081", mapped["model"],
+                        _resp.status_code, decision.http_status,
+                        decision.error_code, decision.message,
+                        action=decision.pool_action,
+                        retry_after=decision.retry_after,
+                        ms=(time.monotonic() - _req_start) * 1000,
+                    )
+                )
+                return _anthropic_decision_response(
+                    decision,
+                    request_id=request_id,
+                    origin="anthropic:8081",
+                    original_status=_resp.status_code,
+                )
+            try:
+                _openai_resp = json.loads(_body_bytes.decode("utf-8"))
+            except Exception:
+                _bump_model_stats(_label, mapped["model"], "err")
+                _bump_model_error(_label, mapped["model"], "502_bad_gateway")
+                return _anthropic_error_response(
+                    502,
+                    "proxy_error",
+                    "upstream invalid response",
+                    request_id=request_id,
+                    origin="anthropic:8081",
+                    error_code="502_bad_gateway",
+                )
+            _anthropic_resp = convert_openai_response_to_anthropic(_openai_resp, original_model)
+            _bump_model_stats(_label, mapped["model"], "ok")
+            if isinstance(_openai_resp, dict):
+                _bump_model_tokens(
+                    _label,
+                    mapped["model"],
+                    normalize_usage(_openai_resp.get("usage"), source="openai_chat"),
+                )
+            return JSONResponse(
+                content=_anthropic_resp,
+                status_code=_resp.status_code,
+                headers={"X-Request-Id": request_id},
+            )
 
         # models[] 未命中：legacy 单端口模式已下线，无兜底路径，显式返回 404
         raise HTTPException(
@@ -2503,6 +3152,56 @@ async def create_message(request: MessagesRequest, raw_request: Request):
             detail=f"模型 '{original_model}' 未在 models[] 中配置路由",
         )
 
+    except HTTPException as exc:
+        _err_type = "not_found_error" if exc.status_code == 404 else ("invalid_request_error" if exc.status_code < 500 else "api_error")
+        _err_code = "404_not_found" if exc.status_code == 404 else _classify_http_error(exc.status_code)
+        logger.warning(
+            _format_err_line(
+                request_id, "anthropic:8081", original_model,
+                exc.status_code, exc.status_code, _err_code, str(exc.detail),
+                ms=(time.monotonic() - _req_start) * 1000,
+            )
+        )
+        return _anthropic_error_response(
+            exc.status_code,
+            _err_type,
+            str(exc.detail),
+            request_id=request_id,
+            origin="anthropic:8081",
+            error_code=_err_code,
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+        logger.warning(
+            _format_err_line(
+                request_id, "anthropic:8081", original_model,
+                None, 502, "502_bad_gateway", f"{type(exc).__name__}: {exc}",
+                ms=(time.monotonic() - _req_start) * 1000,
+            )
+        )
+        return _anthropic_error_response(
+            502,
+            "api_error",
+            f"Upstream connection failed: {type(exc).__name__}",
+            request_id=request_id,
+            origin="anthropic:8081",
+            error_code="502_bad_gateway",
+        )
+    except httpx.ReadTimeout as exc:
+        logger.warning(
+            _format_err_line(
+                request_id, "anthropic:8081", original_model,
+                None, 504, "504_timeout", f"{type(exc).__name__}: {exc}",
+                ms=(time.monotonic() - _req_start) * 1000,
+            )
+        )
+        return _anthropic_error_response(
+            504,
+            "timeout_error",
+            "Upstream read timeout",
+            request_id=request_id,
+            origin="anthropic:8081",
+            error_code="504_timeout",
+        )
     except Exception as e:
         _log_exception(
             "anthropic_messages_failed",
@@ -2511,26 +3210,27 @@ async def create_message(request: MessagesRequest, raw_request: Request):
                 "request_id": request_id,
                 "path": str(raw_request.url.path),
                 "original_model": original_model,
-                "mapped_model": litellm_request.get("model"),
                 "stream": bool(getattr(request, "stream", False)),
                 "message_count": len(getattr(request, "messages", []) or []),
                 "tool_count": len(getattr(request, "tools", []) or []),
                 "has_thinking": bool(getattr(request, "thinking", None)),
                 "max_tokens": getattr(request, "max_tokens", None),
-                "max_completion_tokens": litellm_request.get("max_completion_tokens"),
             },
         )
-
-        # Format error for response
-        error_message = f"Error: {str(e)}"
-
-        # Return detailed error
         status_code = getattr(e, "status_code", 500)
-        raise HTTPException(status_code=status_code, detail=error_message)
+        return _anthropic_error_response(
+            status_code,
+            "api_error",
+            str(e),
+            request_id=request_id,
+            origin="anthropic:8081",
+            error_code=_classify_http_error(status_code),
+        )
 
 
 @app.post("/v1/messages/count_tokens")
 async def count_tokens(request: TokenCountRequest, raw_request: Request):
+    request_id = _get_or_create_request_id(dict(raw_request.headers.items()))
     try:
         original_model = request.original_model or request.model
         display_model = original_model.split("/")[-1] if "/" in original_model else original_model
@@ -2538,16 +3238,46 @@ async def count_tokens(request: TokenCountRequest, raw_request: Request):
             "POST", raw_request.url.path, display_model, display_model,
             len(request.messages), len(request.tools) if request.tools else 0, 200,
         )
-        token_count = _estimate_messages_tokens(
-            request.messages, request.model, system=request.system, tools=request.tools,
+
+        def _dump_item(item):
+            if hasattr(item, "model_dump"):
+                return item.model_dump()
+            if isinstance(item, dict):
+                return item
+            return dict(item) if hasattr(item, "items") else item
+
+        dumped_messages = [_dump_item(m) for m in (request.messages or [])]
+        dumped_system = (
+            [_dump_item(s) for s in request.system]
+            if isinstance(request.system, list)
+            else request.system
         )
-        return TokenCountResponse(input_tokens=token_count)
+        dumped_tools = (
+            [_dump_item(t) for t in request.tools]
+            if request.tools is not None
+            else None
+        )
+        token_count = _estimate_messages_tokens(
+            dumped_messages, request.model, system=dumped_system, tools=dumped_tools,
+        )
+        return JSONResponse(
+            content={"input_tokens": token_count},
+            status_code=200,
+            headers={"X-Request-Id": request_id},
+        )
     except Exception as e:
         import traceback
 
         error_traceback = traceback.format_exc()
         logger.error(f"Error counting tokens: {str(e)}\n{error_traceback}")
-        raise HTTPException(status_code=500, detail=f"Error counting tokens: {str(e)}")
+        return _anthropic_error_response(
+            500,
+            "api_error",
+            f"Error counting tokens: {str(e)}",
+            request_id=request_id,
+            origin="anthropic:8081",
+            error_code="500_internal_error",
+        )
 
 
 @app.get("/v1/models")
@@ -2560,6 +3290,34 @@ async def list_models():
         for m in _anthropic_port_models()
     ]
     return {"data": models, "object": "list", "has_more": False}
+
+
+@app.get("/v1/models/{model_id:path}")
+async def get_model(model_id: str, raw_request: Request):
+    """8081 Anthropic /v1/models/{model_id} — 按主名或别名匹配返回模型元数据，未命中返回 404 Anthropic 信封。"""
+    if not model_id:
+        return await list_models()
+    request_id = _get_or_create_request_id(dict(raw_request.headers.items()))
+    for m in _anthropic_port_models():
+        if m.get("id") == model_id or model_id in (m.get("aliases") or []):
+            return JSONResponse(
+                content={
+                    "id": m["id"],
+                    "type": "model",
+                    "display_name": m.get("display_name") or m["id"],
+                    "created_at": "2024-01-01T00:00:00Z",
+                },
+                status_code=200,
+                headers={"X-Request-Id": request_id},
+            )
+    return _anthropic_error_response(
+        404,
+        "not_found_error",
+        f"Model '{model_id}' not found",
+        request_id=request_id,
+        origin="anthropic:8081",
+        error_code="404_not_found",
+    )
 
 
 @app.get("/api/tags")
@@ -2590,10 +3348,48 @@ async def root():
 #      —— dashboard.routes 在模块级 import 它们；
 #   2. 在 catch_all 之前 —— 否则 "/{path:path}" 会先匹配掉 /dashboard 与
 #      /api/*，与拆分前的注册顺序不一致。
+from fastapi.staticfiles import StaticFiles  # noqa: E402
 from dashboard.routes import dashboard_router  # noqa: E402
+
+
+class _SafeStaticFiles(StaticFiles):
+    """StaticFiles wrapper that returns 404 instead of RuntimeError if static dir is not created yet."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        if self.directory and not Path(self.directory).is_dir():
+            resp = JSONResponse({"detail": "Not Found"}, status_code=404)
+            await resp(scope, receive, send)
+            return
+        req_path = str(scope.get("path") or "")
+        is_asset = scope.get("type") == "http" and req_path.endswith((".js", ".css"))
+        if not is_asset:
+            await super().__call__(scope, receive, send)
+            return
+
+        async def _send_with_no_cache(message) -> None:
+            if message.get("type") == "http.response.start" and message.get("status") in (200, 304):
+                headers = [
+                    (k, v)
+                    for k, v in (message.get("headers") or [])
+                    if k.lower() != b"cache-control"
+                ]
+                headers.append((b"cache-control", b"no-cache"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await super().__call__(scope, receive, _send_with_no_cache)
+
 
 # 管理面路由挂到独立的 dashboard_app（8079），与主 app（8081）分离。
 # 挂到 dashboard_app 后，/dashboard 与 /api/* 在 8079 可用，8081 不再提供这些端点。
+dashboard_app.mount(
+    "/dashboard/static",
+    _SafeStaticFiles(
+        directory=str(Path(__file__).resolve().parent / "dashboard" / "static"),
+        check_dir=False,
+    ),
+    name="dashboard_static",
+)
 dashboard_app.include_router(dashboard_router)
 
 
@@ -2616,10 +3412,15 @@ async def catch_all(request: Request, path: str):
             body = body.decode("utf-8", errors="replace")[:500]
     except:
         pass
-    logger.warning(f"⚠️ UNHANDLED: {request.method} /{path} body={body}")
-    return JSONResponse(
-        content={"error": f"Endpoint /{path} not implemented by this proxy"},
-        status_code=404,
+    rid = _get_or_create_request_id(dict(request.headers.items()))
+    logger.warning(f"⚠️ UNHANDLED: {request.method} /{path} rid={rid} body={body}")
+    return _anthropic_error_response(
+        404,
+        "not_found_error",
+        f"Endpoint /{path} not implemented by this proxy",
+        request_id=rid,
+        origin="anthropic:8081",
+        error_code="404_not_found",
     )
 
 
