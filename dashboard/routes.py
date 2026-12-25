@@ -71,6 +71,7 @@ from dashboard import (
     api_config,
     api_codebuddy_acp,
     api_minimax,
+    api_snapshot,
     frontend,
 )
 

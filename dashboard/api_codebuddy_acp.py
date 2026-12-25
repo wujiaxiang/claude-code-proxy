@@ -8,10 +8,12 @@
 不依赖 server.py 任何符号（纯文件读写），避免热重载快照问题。
 """
 
+import asyncio
 import json
 import os
 import time
 from datetime import datetime
+from typing import Optional
 
 from fastapi import HTTPException
 
@@ -63,20 +65,83 @@ DEFAULTS = {
 AGENT_DEFAULT = {"name": "outsourcer", "enabled": True, "prompt": ""}  # prompt 由 MCP server 端内置默认兜底
 
 
+_CATALOG_READER_PATH = os.path.expanduser("~/.config/opencode/mcp/codebuddy_catalog.py")
+_CATALOG_MOD_CACHE: Optional[tuple] = None   # (reader_mtime, mod)
+_CATALOG_ROWS_CACHE: Optional[tuple] = None  # (reader_mtime, storage_sig, rows)
+
+
+def _safe_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _load_catalog_module(reader: str):
+    global _CATALOG_MOD_CACHE
+    reader_mtime = _safe_mtime(reader)
+    if reader_mtime <= 0:
+        return None, 0.0
+    if _CATALOG_MOD_CACHE is not None and _CATALOG_MOD_CACHE[0] == reader_mtime:
+        return _CATALOG_MOD_CACHE[1], reader_mtime
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("codebuddy_catalog", reader)
+    if spec is None or spec.loader is None:
+        return None, 0.0
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _CATALOG_MOD_CACHE = (reader_mtime, mod)
+    return mod, reader_mtime
+
+
+def _catalog_storage_sig(mod) -> tuple:
+    local_storage = getattr(mod, "LOCAL_STORAGE", os.path.expanduser("~/.codebuddy/local_storage"))
+    if not os.path.isdir(local_storage):
+        return ()
+    entries = []
+    try:
+        with os.scandir(local_storage) as it:
+            for entry in it:
+                if entry.name.startswith("entry_") and entry.name.endswith(".info"):
+                    try:
+                        entries.append((entry.name, entry.stat().st_mtime_ns))
+                    except OSError:
+                        pass
+    except OSError:
+        return ()
+    entries.sort()
+    return tuple(entries)
+
+
 def _read_catalog(refresh: bool = False):
     """从 CLI local_storage 缓存读最细模型目录（id/credits 倍率）。
     个人版无实时 API（CLI 对无 enterpriseId 账号 skip 远端调用，走 fallback 组装落盘），
     缓存即最细数据源；refresh=True 跑一次轻量 CLI 触发刷新（慢，20-90s）。
-    credits=0 → 真免费（登录态额度内）；>0 → 收费倍率。读不到回落 MODEL_META 硬编码。"""
-    import importlib.util
-    reader = os.path.expanduser("~/.config/opencode/mcp/codebuddy_catalog.py")
+    credits=0 → 真免费（登录态额度内）；>0 → 收费倍率。读不到回落 MODEL_META 硬编码。
+    按脚本与 local_storage 文件 mtime 缓存，避免每次 GET 重新 exec_module + 解析 JSON。"""
+    global _CATALOG_ROWS_CACHE
+    reader = _CATALOG_READER_PATH
     try:
-        spec = importlib.util.spec_from_file_location("codebuddy_catalog", reader)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        rows = mod.refresh() if refresh else mod.read_models()
-        if rows:
-            return rows
+        mod, reader_mtime = _load_catalog_module(reader)
+        if mod is None:
+            return MODEL_META
+        if refresh:
+            rows = mod.refresh()
+            sig = _catalog_storage_sig(mod)
+            result = rows if rows else MODEL_META
+            _CATALOG_ROWS_CACHE = (reader_mtime, sig, result)
+            return result
+        sig = _catalog_storage_sig(mod)
+        if (
+            _CATALOG_ROWS_CACHE is not None
+            and _CATALOG_ROWS_CACHE[0] == reader_mtime
+            and _CATALOG_ROWS_CACHE[1] == sig
+        ):
+            return _CATALOG_ROWS_CACHE[2]
+        rows = mod.read_models()
+        result = rows if rows else MODEL_META
+        _CATALOG_ROWS_CACHE = (reader_mtime, sig, result)
+        return result
     except Exception:
         pass
     return MODEL_META
@@ -92,6 +157,8 @@ def _read_config() -> dict:
             cfg["pro"] = raw["pro"]
         if isinstance(raw.get("flash"), dict):
             cfg["flash"] = raw["flash"]
+        if isinstance(raw.get("agent"), dict):
+            cfg["agent"] = raw["agent"]
     except FileNotFoundError:
         pass
     except Exception as e:  # 损坏文件不阻断读取，按默认值兜底
@@ -122,7 +189,8 @@ async def api_get_codebuddy_acp_config(refresh: bool = False):
     data = _read_config()
     data["updatedAt"] = (datetime.fromtimestamp(os.path.getmtime(CONFIG_PATH)).isoformat(timespec="seconds")
                          if os.path.exists(CONFIG_PATH) else None)
-    data["models"] = _read_catalog(refresh=refresh)
+    data["models"] = (await asyncio.to_thread(_read_catalog, True)
+                      if refresh else _read_catalog(refresh=False))
     return data
 
 

@@ -31,6 +31,7 @@ class TargetUpdate(BaseModel):
     targetProtocol: Optional[str] = None
     routePrefix: Optional[str] = None
     models: Optional[List] = None
+    replaceModels: Optional[bool] = None
     crackTool: Optional[str] = None
     secretRef: Optional[str] = None
     apikeyEnv: Optional[str] = None
