@@ -48,6 +48,12 @@ ENV/
 .idea/
 .vscode/
 *.swp
+
+# 备份凭据/配置与运行时目录（不入库）
+secrets.json.bak.*
+targets.json.bak-*
+.playwright-cli/
+.omc/
 *.swo
 
 # 临时调研脚本（以 _ 开头的文件）

@@ -1,0 +1,9 @@
+/root/shared-workspace/claude-code-proxy/proxy.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    copytruncate
+    missingok
+    notifempty
+}
