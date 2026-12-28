@@ -43,8 +43,8 @@ handler 内部吞异常时，把错误写进 result 的子 dict（如 `{"error":
                 code=1001，当天积分直接丢失。上游对认证失败**不返 401**，只返 200，
                 所以 body 里 code!=0 也必须判失败，否则 cron 静默 exit 0 无告警）
   codebuddy  : Buddy加油站每日签到（100积分）+ 成长任务领取 + token 到期前刷新
-               （槽1 仅剩余<2天时兜底：槽1 凭据链归 CodeBuddy CLI，代理侧只读同步器
-                负责灌进 secrets.json；cron 每天刷槽1 会与 CLI 抢轮换链。槽2 起仍 <30 天）
+               （槽1 已禁用自动刷新：槽1 用户在其他机器登录，自动刷新会导致多机抢轮换链失效。
+                槽2 起保持 <30 天自动刷新）
   copilot    : 企业 seat 无限额度，无签到无刷新
 
   注：codebuddy 与 WorkBuddy 共用同一套用户体系，codebuddy_token 可直接调
@@ -63,10 +63,13 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import logging
 import os
 import sys
 import time
 from pathlib import Path
+
+logger = logging.getLogger("crack_daily")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 # 仓库根 = crack_daily.py 所在目录（脚本在仓库根，不是再上一层）
@@ -85,6 +88,7 @@ def _load_secrets(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
+        logger.warning(f"crack_daily: 读取 secrets 失败: {path}", exc_info=True)
         return {}
 
 
@@ -116,7 +120,7 @@ def daily_traework(secrets: dict, out: list[str], secrets_path: Path | None = No
             p += "=" * (-len(p) % 4)
             exp = json.loads(base64.urlsafe_b64decode(p)).get("exp")
         except Exception:
-            pass
+            logger.debug("crack_daily: trae-work token 非 JWT，无法解析 exp", exc_info=True)
         if exp:
             remain_days = (exp - time.time()) / 86400
             if remain_days < 2:
@@ -269,12 +273,10 @@ def daily_codebuddy(secrets: dict, out: list[str], secrets_path: Path | None = N
             _log(f"  ❌ codebuddy[{nickname}]: 签到异常 {e}", out)
 
         # ── token 刷新：JWT exp 剩余低于阈值时用 refreshToken 换新（refreshToken 会轮换，需回写）
-        # 槽位差异化阈值（2026-10-25 踩坑后定）：
-        #   槽1（主账号，8084 透传用）：仅剩余 < 2 天时**兜底**刷新。
-        #     槽1 的凭据链归 CodeBuddy CLI 持有，代理侧 gateways/codebuddy.py 的只读同步器
-        #     会把 CLI 现役凭据灌进 secrets.json 槽1。旧阈值 30 天 > token 寿命 28 天，
-        #     等于每天都刷新槽1，与 CLI 抢同一条轮换链（CLI 那份随即作废，最终只能人工重登）。
-        #   槽2 及其它槽位：保持 < 30 天（这些账号没有 CLI 在跑，cron 是唯一刷新者）。
+        # 槽位差异化策略：
+        #   槽1（主账号，阿软）：已禁用自动刷新（由于用户在其他机器登录 slot 1，自动刷新会
+        #     轮换/吊销共享的单次有效 refreshToken 链，导致跨机冲突）。
+        #   槽2 及其它槽位：保持 < 30 天自动刷新（cron 是唯一刷新者）。
         try:
             import base64
             exp = None
@@ -283,14 +285,17 @@ def daily_codebuddy(secrets: dict, out: list[str], secrets_path: Path | None = N
                 p += "=" * (-len(p) % 4)
                 exp = json.loads(base64.urlsafe_b64decode(p)).get("exp")
             except Exception:
-                pass
+                logger.debug("crack_daily: codebuddy token 非 JWT，无法解析 exp", exc_info=True)
             rt = acct["refresh_token"]
-            refresh_threshold = 2.0 if slot == 1 else 30.0
-            if exp and rt:
+            if slot == 1:
+                acct_result["refresh"] = {"skipped": True, "reason": "slot1_multi_device_no_refresh"}
+                _log(f"  ⏭️  codebuddy[{nickname}]: 跳过刷新（槽1 已禁用自动刷新，避免与其他机器抢轮换链）", out)
+            elif exp and rt:
                 remain_days = (exp - time.time()) / 86400
+                refresh_threshold = 30.0
                 if remain_days < refresh_threshold:
                     _log(f"  🔄 codebuddy[{nickname}]: token 剩 {remain_days:.1f} 天"
-                         f"（< {refresh_threshold:.0f} 天兜底阈值），执行刷新", out)
+                         f"（< {refresh_threshold:.0f} 天刷新阈值），执行刷新", out)
                     ok = _codebuddy_refresh_single(secrets, acct, out)
                     if ok:
                         acct_result["refresh"] = {"done": True}
@@ -303,8 +308,7 @@ def daily_codebuddy(secrets: dict, out: list[str], secrets_path: Path | None = N
                             _log(f"  ⚠️  codebuddy[{nickname}]: secrets 写回失败 {e}", out)
                 else:
                     acct_result["refresh"] = {"skipped": True, "remainDays": round(remain_days, 1)}
-                    _log(f"  ✅ codebuddy[{nickname}]: token 剩 {remain_days:.0f} 天，无需刷新"
-                         + ("（槽1 续期归 CodeBuddy CLI，cron 只兜底）" if slot == 1 else ""), out)
+                    _log(f"  ✅ codebuddy[{nickname}]: token 剩 {remain_days:.0f} 天，无需刷新", out)
             elif not rt:
                 _log(f"  ⚠️  codebuddy[{nickname}]: 无 refresh_token，无法自动刷新", out)
         except Exception as e:
@@ -510,7 +514,7 @@ def main() -> int:
         last_run.parent.mkdir(parents=True, exist_ok=True)
         last_run.write_text(datetime.datetime.now().isoformat(), encoding="utf-8")
     except Exception:
-        pass
+        logger.debug("crack_daily: 写入最后运行时间戳失败", exc_info=True)
     try:
         Path(args.log).parent.mkdir(parents=True, exist_ok=True)
         Path(args.log).write_text("\n".join(out) + "\n", encoding="utf-8")
