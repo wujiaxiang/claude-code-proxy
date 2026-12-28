@@ -49,7 +49,8 @@ _FINISH_MAP = {
     "incomplete": "max_tokens",
     "tool_calls": "tool_use",
     "function_call": "tool_use",  # LiteLLM 漏映射，补上
-    "content_filter": "refusal",
+    "content_filter": "end_turn",
+    "stop_sequence": "stop_sequence",
 }
 
 # Anthropic delta 类型 → 载荷字段名（_has_content 用）
@@ -485,11 +486,18 @@ class OpenAIStreamToAnthropicConverter:
 
         if finish_reason:
             self._close_and_drain_all(out)
+            raw_stop = ch0.get("stop_sequence")
+            if not isinstance(raw_stop, str) or not raw_stop:
+                raw_stop = chunk.get("stop_sequence")
+            detected_stop = raw_stop if isinstance(raw_stop, str) and raw_stop else None
+            stop_reason = _FINISH_MAP.get(finish_reason, "end_turn")
+            if detected_stop:
+                stop_reason = "stop_sequence"
             md = {
                 "type": "message_delta",
                 "delta": {
-                    "stop_reason": _FINISH_MAP.get(finish_reason, "end_turn"),
-                    "stop_sequence": None,
+                    "stop_reason": stop_reason,
+                    "stop_sequence": detected_stop,
                 },
                 "usage": to_anthropic_usage(self.last_usage),
             }

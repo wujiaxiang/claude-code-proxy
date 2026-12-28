@@ -582,7 +582,7 @@ def test_l14_finish_reason_and_malformed_tool_args_warning():
         {"choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "content_filter"}]},
         "claude-sonnet-4-6",
     )
-    assert r_cf["stop_reason"] == "refusal", r_cf
+    assert r_cf["stop_reason"] == "end_turn", r_cf
 
     records = []
 

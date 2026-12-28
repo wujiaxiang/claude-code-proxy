@@ -20,10 +20,13 @@ import argparse
 import base64
 import hashlib
 import json
+import logging
 import os
 import sys
 import urllib.request
 from pathlib import Path
+
+logger = logging.getLogger("crack_traework")
 
 SCRIPT_DIR = Path(__file__).parent
 
@@ -158,6 +161,7 @@ def _load_secrets(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
+        logger.warning(f"crack_traework: 读取 secrets 失败: {path}", exc_info=True)
         return {}
 
 
@@ -338,6 +342,7 @@ def cmd_refresh(secrets_path: Path, auth: dict) -> int:
         import datetime
         print(f"✅ access token 已刷新，新到期: {datetime.datetime.fromtimestamp(exp).isoformat()}")
     except Exception:
+        logger.debug("crack_traework: 无法解析新 access token 的 exp", exc_info=True)
         print("✅ access token 已刷新")
     print(f"   已写回: {secrets_path}")
     return 0

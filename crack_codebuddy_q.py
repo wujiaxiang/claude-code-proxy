@@ -34,9 +34,12 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import logging
 from pathlib import Path
 
 import httpx
+
+logger = logging.getLogger("crack_codebuddy_q")
 
 # ── endpoint 候选（本机 local_storage 确认 CLI 用 copilot.tencent.com）──
 BASE_URLS = ["https://copilot.tencent.com", "https://www.codebuddy.ai"]
@@ -73,6 +76,7 @@ def _jwt_exp(token: str):
         exp = json.loads(base64.urlsafe_b64decode(p)).get("exp")
         return datetime.datetime.fromtimestamp(exp) if exp else None
     except Exception:
+        logger.debug("crack_codebuddy_q: 无法解析 JWT exp", exc_info=True)
         return None
 
 
@@ -113,6 +117,7 @@ def _call(method: str, path: str, token: str, body: dict | None = None,
                 try:
                     data = resp.json()
                 except Exception:
+                    logger.debug("crack_codebuddy_q: 非 JSON 响应，回退 raw 文本", exc_info=True)
                     data = {"raw": resp.text[:200]}
                 if resp.status_code in (401, 403, 404) or isinstance(data, dict) and data.get("code") in (401, 404, 12403):
                     # 该 base 不认此 token（如 www.codebuddy.ai 对 IOA token 直接 401）
@@ -363,7 +368,7 @@ def codebuddy_status(token: str, refresh_token: str = "") -> dict:
         d = (dn or {}).get("data", {}) or {}
         result["extra"]["dosageNotifyCode"] = d.get("dosageNotifyCode")
     except Exception:
-        pass
+        logger.debug("crack_codebuddy_q: 用量通知状态查询失败（可选）", exc_info=True)
 
     return result
 

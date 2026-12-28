@@ -182,7 +182,7 @@ async def api_update_models(update: ModelsUpdate):
     errors = _cfg.validate_targets(cfg)
     if errors:
         raise HTTPException(status_code=422, detail=errors)
-    _cfg.save_targets(cfg)
+    await asyncio.to_thread(_cfg.save_targets, cfg)
     await _reload_targets()
     return {"ok": True}
 
@@ -212,7 +212,7 @@ async def api_update_target(label: str, update: TargetUpdate):
     errors = _cfg.validate_targets(cfg)
     if errors:
         raise HTTPException(status_code=422, detail=errors)
-    _cfg.save_targets(cfg)
+    await asyncio.to_thread(_cfg.save_targets, cfg)
     invalidate_live_models_cache(label)
     await _reload_targets()
     return {"ok": True, "label": label}
@@ -279,7 +279,7 @@ async def api_prune_models(label: str):
         errors = _cfg.validate_targets(cfg)
         if errors:
             raise HTTPException(status_code=422, detail=errors)
-        _cfg.save_targets(cfg)
+        await asyncio.to_thread(_cfg.save_targets, cfg)
         await _reload_targets()
     return {"ok": True, "label": label, "removed": removed, "keptCount": len(kept)}
 

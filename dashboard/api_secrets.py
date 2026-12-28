@@ -56,7 +56,7 @@ async def api_update_secret(label: str, update: SecretUpdate):
         secrets[ref] = update.value
     else:
         secrets.pop(ref, None)
-    _cfg.save_secrets(secrets)
+    await asyncio.to_thread(_cfg.save_secrets, secrets)
     _refresh_secrets()
     return {"ok": True, "label": label, "secretRef": ref, "secretSet": bool(update.value)}
 
@@ -114,7 +114,7 @@ async def api_update_secret_bulk(label: str, update: SecretBulkUpdate):
         raise HTTPException(status_code=422, detail="; ".join(errors))
     if count == 0:
         raise HTTPException(status_code=422, detail="未识别到有效字段（token/refreshToken 等）")
-    _cfg.save_secrets(secrets)
+    await asyncio.to_thread(_cfg.save_secrets, secrets)
     _refresh_secrets()
     # 判定主 token 是否已配置（优先必填字段第一个）
     main_key = next(iter(sorted(required_keys)), f"{label.replace('-', '_')}_token")

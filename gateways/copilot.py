@@ -677,12 +677,12 @@ async def _write_copilot_responses_stream(writer, resp, model: str, label: str) 
         logger.debug(f"[{label}] responses stream: client disconnected")
         return False
     except Exception as exc:
-        logger.warning(f"[{label}] responses stream conversion failed: {exc}")
+        logger.warning(f"[{label}] responses stream conversion failed: {exc}", exc_info=True)
         try:
             writer.write(b"data: [DONE]\n\n")
             await writer.drain()
         except Exception:
-            pass
+            logger.debug(f"[{label}] responses stream: failed to write final [DONE]", exc_info=True)
         return False
 
 

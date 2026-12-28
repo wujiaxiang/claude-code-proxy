@@ -64,6 +64,7 @@ def _ttl_seconds(state: dict) -> float:
             exp_dt = exp_dt.replace(tzinfo=timezone.utc)
         return (exp_dt - datetime.now(timezone.utc)).total_seconds()
     except Exception:
+        logger.debug("nous: 无法解析 auth.json expires_at", exc_info=True)
         return -1.0
 
 
@@ -106,7 +107,7 @@ async def nous_sync_loop() -> None:
     """后台定时同步循环（lifespan 注册，60s 周期）。"""
     while True:
         try:
-            sync_nous_token()
+            await asyncio.to_thread(sync_nous_token)
         except Exception as e:
             logger.warning(f"nous: 同步异常: {e}")
         await asyncio.sleep(SYNC_INTERVAL_SECONDS)

@@ -9,6 +9,7 @@ v2：删除 env 段——.env 已废弃，运行配置（端口/日志/缓存等
 server 段，随 targets 一起导出/导入。
 """
 
+import asyncio
 from datetime import datetime
 
 from fastapi import HTTPException
@@ -75,8 +76,8 @@ async def api_config_import(payload: dict):
         raise HTTPException(status_code=422, detail={"configErrors": errors})
 
     # 2. 写 targets.json + secrets.json
-    _cfg.save_targets(targets)
-    _cfg.save_secrets(secrets)
+    await asyncio.to_thread(_cfg.save_targets, targets)
+    await asyncio.to_thread(_cfg.save_secrets, secrets)
 
     # 3. 热重载（targets 含端口 diff；secrets 即时生效；server 段需重启才生效）
     await _reload_targets()

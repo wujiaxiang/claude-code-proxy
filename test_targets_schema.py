@@ -832,5 +832,114 @@ def test_legacy_top_level_models_still_valid():
     print("PASS test_legacy_top_level_models_still_valid: legacy top-level models still work")
 
 
+# ─── 8081 模型窗口元数据 + extraHeaders ───
+def test_validate_models_window_and_extra_headers():
+    """contextWindow/maxOutputTokens/extraHeaders 可选字段校验通过；非法类型报错。"""
+    base = {"name": "sonnet", "aliases": ["s"], "target": {"port": 8082, "model": "gpt-6-luna"},
+            "contextWindow": 400000, "maxOutputTokens": 128000,
+            "extraHeaders": {"X-Test-Header": "v1"}}
+    cfg = {"targets": [
+        {"label": "anthropic-compatible", "listenPort": 8081, "category": "free",
+         "handler": "anthropic", "enabled": True, "models": [base]},
+    ]}
+    assert validate_targets(cfg) == [], f"合法可选字段应通过校验: {validate_targets(cfg)}"
+    for key, bad in (("contextWindow", "400000"), ("contextWindow", True),
+                     ("maxOutputTokens", 0), ("extraHeaders", ["X-Test"]),
+                     ("extraHeaders", {"X-Only-Value": 1})):
+        bad_model = dict(base)
+        bad_model[key] = bad
+        bad_cfg = {"targets": [dict(cfg["targets"][0], models=[bad_model])]}
+        errors = validate_targets(bad_cfg)
+        assert any(f".{key}" in e["path"] for e in errors), f"{key}={bad!r} 应报错: {errors}"
+
+
+def test_resolve_model_entry_and_window_fields():
+    """_resolve_model_entry 命中完整条目；_anthropic_port_models 按配置附带窗口字段。"""
+    import server as _srv
+    models = [
+        {"name": "claude-sonnet-5", "aliases": ["sonnet"],
+         "target": {"port": 8082, "model": "gpt-6.1-terra"},
+         "contextWindow": 400000, "maxOutputTokens": 128000,
+         "extraHeaders": {"X-Test": "1"}},
+        {"name": "claude-opus-5", "aliases": ["opus"],
+         "target": {"port": 8082, "model": "gpt-6.1-sol"}},
+    ]
+    restore = _inject_targets([], models=models)
+    try:
+        assert config_store._resolve_model_entry({"targets": [], "models": models}, "sonnet") == models[0]
+        assert config_store._resolve_model_entry(models, "claude-sonnet-5") == models[0]
+        assert config_store._resolve_model_entry(models, "nope") is None
+        out = _srv._anthropic_port_models()
+        s = next(m for m in out if m["id"] == "claude-sonnet-5")
+        o = next(m for m in out if m["id"] == "claude-opus-5")
+        assert s["context_window"] == 400000 and s["max_input_tokens"] == 400000 and s["max_tokens"] == 128000, s
+        assert "context_window" not in o and "max_tokens" not in o and "max_input_tokens" not in o, o
+    finally:
+        restore()
+
+
+def test_apply_model_extra_headers():
+    """extraHeaders 合并到上游头且不覆盖 hop-by-hop 头；默认不注入 X-GitHub-Api-Version。"""
+    import server as _srv
+    hdrs = {"host": "127.0.0.1:8082", "content-length": "10", "content-type": "application/json"}
+    _srv._apply_model_extra_headers(hdrs, {"extraHeaders": {
+        "X-Custom": "abc", "HOST": "evil", "Content-Length": "999"}})
+    assert hdrs["X-Custom"] == "abc"
+    assert hdrs["host"] == "127.0.0.1:8082" and hdrs["content-length"] == "10"
+    assert "X-GitHub-Api-Version" not in hdrs
+    plain = {}
+    _srv._apply_model_extra_headers(plain, None)
+    assert plain == {}
+
+
+def test_anthropic_stream_timeout_and_idle_ping():
+    """流式 /v1/messages 读超时 600s；上游空闲时产出 Anthropic ping 帧。"""
+    import asyncio
+    import server as _srv
+    assert _srv._ANTHROPIC_STREAM_TIMEOUT.read == 600.0
+
+    class _FakeResp:
+        async def aiter_bytes(self):
+            await asyncio.sleep(0.12)
+            yield b'data: {"type":"x"}\n\n'
+
+    async def run():
+        chunks = [c async for c in _srv._aiter_bytes_with_idle_ping(_FakeResp(), idle_seconds=0.03)]
+        return chunks
+
+    chunks = asyncio.run(run())
+    assert chunks[0] == _srv._SSE_PING_FRAME and chunks[-1] == b'data: {"type":"x"}\n\n', chunks
+
+
+def test_v1_models_window_metadata_http():
+    """/v1/models 与 /v1/models/{id} 返回窗口字段，并保留既有字段。"""
+    import asyncio
+    import httpx
+    import server as _srv
+    models = [
+        {"name": "claude-sonnet-5", "aliases": ["sonnet"],
+         "target": {"port": 8082, "model": "gpt-6.1-terra"},
+         "contextWindow": 400000, "maxOutputTokens": 128000},
+        {"name": "claude-opus-5", "aliases": ["opus"],
+         "target": {"port": 8082, "model": "gpt-6.1-sol"}},
+    ]
+    restore = _inject_targets([], models=models)
+    try:
+        async def run():
+            transport = httpx.ASGITransport(app=_srv.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8081") as c:
+                return (await c.get("/v1/models")).json(), (await c.get("/v1/models/sonnet")).json(), \
+                    (await c.get("/v1/models/opus")).json()
+        listed, one, plain = asyncio.run(run())
+        s = next(m for m in listed["data"] if m["id"] == "claude-sonnet-5")
+        assert s["context_window"] == 400000 and s["max_input_tokens"] == 400000 and s["max_tokens"] == 128000, s
+        assert s["object"] == "model" and s["type"] == "model" and s["aliases"] == ["sonnet"], s
+        assert one["context_window"] == 400000 and one["max_input_tokens"] == 400000 and one["max_tokens"] == 128000, one
+        assert one["type"] == "model" and one["display_name"], one
+        assert "context_window" not in plain and "max_tokens" not in plain, plain
+    finally:
+        restore()
+
+
 if __name__ == "__main__":
     main()

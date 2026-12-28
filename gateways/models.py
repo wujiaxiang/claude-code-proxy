@@ -358,6 +358,24 @@ async def _get_target_models_async(label: str) -> List[dict]:
     return _build_target_models(target, source, live_ids)
 
 
+def _anthropic_model_window_fields(m: dict) -> dict:
+    """从 models[] 条目的可选 contextWindow/maxOutputTokens 派生 Anthropic /v1/models 窗口字段。
+
+    - context_window / max_input_tokens = contextWindow（输入上下文窗口）
+    - max_tokens = maxOutputTokens（最大输出 token）
+    未配置的字段不出现在返回 dict 中，保持既有响应形状不变。
+    """
+    out: dict = {}
+    cw = m.get("contextWindow")
+    mo = m.get("maxOutputTokens")
+    if isinstance(cw, int) and not isinstance(cw, bool) and cw > 0:
+        out["context_window"] = cw
+        out["max_input_tokens"] = cw
+    if isinstance(mo, int) and not isinstance(mo, bool) and mo > 0:
+        out["max_tokens"] = mo
+    return out
+
+
 def _anthropic_port_models() -> List[dict]:
     """8081 Anthropic 端口模型列表——动态来自 targets.json 顶层 models[]。
 
@@ -366,8 +384,9 @@ def _anthropic_port_models() -> List[dict]:
     取代硬编码常量（曾含 claude-opus-4-20250514 等不可用死名单——那些模型
     名无法被 _resolve_model_alias 命中，只会在客户端模型列表里误导用户）。
 
-    返回 [{id, display_name, aliases, target}]：id=name 主模型名，aliases 为其
-    别名（均可被 _resolve_model_alias 命中），target 为下游端口+真实模型。
+    返回 [{id, display_name, aliases, target, ...}]：id=name 主模型名，aliases 为其
+    别名（均可被 _resolve_model_alias 命中），target 为下游端口+真实模型；
+    若条目配置了 contextWindow/maxOutputTokens，附带派生窗口字段供 /v1/models 使用。
     """
     out: List[dict] = []
     for m in _srv._MODELS_CFG.get("models", []):
@@ -381,6 +400,7 @@ def _anthropic_port_models() -> List[dict]:
             "display_name": _humanize_model_name(name),
             "aliases": aliases,
             "target": {"port": tgt.get("port"), "model": tgt.get("model")} if isinstance(tgt, dict) else {},
+            **_anthropic_model_window_fields(m),
         })
     return out
 

@@ -203,12 +203,12 @@ def test_finish_reason_mapping():
     assert _FINISH_MAP["incomplete"] == "max_tokens"
     assert _FINISH_MAP["tool_calls"] == "tool_use"
     assert _FINISH_MAP["function_call"] == "tool_use"  # LiteLLM 漏映射，补上
-    assert _FINISH_MAP["content_filter"] == "refusal"
+    assert _FINISH_MAP["content_filter"] == "end_turn"
 
     ev_inc = _events(_oai_chunks([{"choices": [{"delta": {"content": "x"}, "finish_reason": "incomplete"}]}]))
     assert [e[1] for e in ev_inc if e[0] == "message_delta"][0]["delta"]["stop_reason"] == "max_tokens"
     ev_cf = _events(_oai_chunks([{"choices": [{"delta": {"content": "x"}, "finish_reason": "content_filter"}]}]))
-    assert [e[1] for e in ev_cf if e[0] == "message_delta"][0]["delta"]["stop_reason"] == "refusal"
+    assert [e[1] for e in ev_cf if e[0] == "message_delta"][0]["delta"]["stop_reason"] == "end_turn"
     print("PASS test_finish_reason_mapping")
 
 

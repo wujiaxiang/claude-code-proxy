@@ -27,9 +27,12 @@ Copilot 无签到机制，checkin 固定 disabled；token 非 JWT，refresh 解�
 from __future__ import annotations
 
 import json
+import logging
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+logger = logging.getLogger("crack_copilot_q")
 
 # 企业版 GHE 认证/用量端点（api 子域；inference 走 copilot-api 子域）
 # 可由环境变量 COPILOT_GHE_API_HOST 覆盖（默认 api.bmw.ghe.com）
@@ -149,6 +152,7 @@ def _load_secrets(path: str | None = None) -> dict:
     try:
         return json.loads(p.read_text(encoding="utf-8"))
     except Exception:
+        logger.warning(f"crack_copilot_q: 读取 secrets 失败: {p}", exc_info=True)
         return {}
 
 

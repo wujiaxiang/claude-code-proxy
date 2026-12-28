@@ -17,8 +17,11 @@ revoke（详见 gateways/nous.py docstring 踩坑记录）。刷新/重新登录
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
+
+logger = logging.getLogger("crack_nous")
 
 SCRIPT_DIR = Path(__file__).parent
 AUTH_FILE = Path("/data/docker/hermes/data/auth.json")
@@ -28,6 +31,7 @@ def _load_secrets(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
+        logger.warning(f"crack_nous: 读取 secrets 失败: {path}", exc_info=True)
         return {}
 
 

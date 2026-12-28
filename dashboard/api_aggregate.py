@@ -102,7 +102,7 @@ async def api_update_aggregate_config(update: AggregateConfigUpdate):
     errors = _cfg.validate_targets(cfg)
     if errors:
         raise HTTPException(status_code=422, detail=errors)
-    _cfg.save_targets(cfg)
+    await asyncio.to_thread(_cfg.save_targets, cfg)
     await _reload_targets()
     return {"ok": True}
 

@@ -378,6 +378,23 @@ def _validate_models(models: list, errors: list, path_prefix: str = "",
                 _err(errors, f"{base}.target.protocol",
                      f"{base}.target.protocol must be 'openai' or 'messages'")
 
+        # 可选窗口/输出上限（8081 anthropic models[] 用，/v1/models 暴露给 Claude Code）
+        for key in ("contextWindow", "maxOutputTokens"):
+            v = m.get(key)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v <= 0):
+                _err(errors, f"{base}.{key}", f"{base}.{key} must be a positive integer")
+
+        # 可选按模型透传上游请求头（仅作用于该模型命中的 8081 转发）
+        extra = m.get("extraHeaders")
+        if extra is not None:
+            if not isinstance(extra, dict):
+                _err(errors, f"{base}.extraHeaders", f"{base}.extraHeaders must be an object")
+            else:
+                for hk, hv in extra.items():
+                    if not isinstance(hk, str) or not isinstance(hv, str):
+                        _err(errors, f"{base}.extraHeaders",
+                             f"{base}.extraHeaders keys and values must be strings")
+
 
 def _get_anthropic_target(targets_or_cfg) -> Optional[dict]:
     """从配置中找到 handler=="anthropic" 的 target（8081 翻译入口）。
@@ -432,6 +449,41 @@ def _resolve_model_alias(models, requested_model: str) -> Optional[dict]:
         models = []
 
     return _match_in_models_list(models, requested_model)
+
+
+def _iter_model_entries(models):
+    """按 _resolve_model_alias 的同源优先级迭代候选 models[] 条目（完整 dict）。"""
+    if isinstance(models, dict) and isinstance(models.get("targets"), list):
+        anth_t = _get_anthropic_target(models)
+        if anth_t is not None and isinstance(anth_t.get("models"), list):
+            yield from anth_t["models"]
+        top = models.get("models", [])
+        if isinstance(top, list):
+            yield from top
+    elif isinstance(models, dict):
+        inner = models.get("models", [])
+        if isinstance(inner, list):
+            yield from inner
+    elif isinstance(models, list):
+        yield from models
+
+
+def _resolve_model_entry(models, requested_model: str) -> Optional[dict]:
+    """按 name/aliases 匹配，返回完整 model 条目 dict（含可选 contextWindow /
+    maxOutputTokens / extraHeaders 等字段），未命中返回 None。
+
+    与 _resolve_model_alias 共用同一数据源和优先级，仅返回值不同：
+    _resolve_model_alias 返回 m["target"]，本函数返回 m 本身。
+    """
+    for m in _iter_model_entries(models):
+        if not isinstance(m, dict):
+            continue
+        if m.get("name") == requested_model:
+            return m
+        aliases = m.get("aliases")
+        if isinstance(aliases, list) and requested_model in aliases:
+            return m
+    return None
 
 
 def _match_in_models_list(models: list, requested_model: str) -> Optional[dict]:

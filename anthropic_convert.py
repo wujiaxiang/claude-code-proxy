@@ -621,6 +621,12 @@ def convert_openai_response_to_anthropic(openai_data: dict, original_model: str)
         if isinstance(raw_finish, str) and raw_finish
         else None
     )
+    raw_stop = choice.get("stop_sequence")
+    if not isinstance(raw_stop, str) or not raw_stop:
+        raw_stop = openai_data.get("stop_sequence")
+    stop_sequence = raw_stop if isinstance(raw_stop, str) and raw_stop else None
+    if stop_sequence:
+        stop_reason = "stop_sequence"
     return {
         "id": openai_data.get("id", f"msg_{uuid.uuid4().hex[:12]}"),
         "type": "message",
@@ -628,6 +634,6 @@ def convert_openai_response_to_anthropic(openai_data: dict, original_model: str)
         "model": openai_data.get("model", original_model),
         "content": content_blocks,
         "stop_reason": stop_reason,
-        "stop_sequence": None,
+        "stop_sequence": stop_sequence,
         "usage": usage,
     }

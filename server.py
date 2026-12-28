@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import AsyncIterator, Callable, List, Dict, Any, Optional, Tuple, Union, Literal
 import httpx
 import os
+import random
 import asyncio
 from urllib.parse import urlparse
 import ipaddress
@@ -18,6 +19,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 import sys
+from log_utils import sanitize_body_preview  # DEBUG 日志脱敏（纯标准库）
 
 # 主模块别名：python server.py 运行时，延迟导入的 from server import X
 # 必须解析到已加载的 __main__，否则会重新执行整个 server.py（双份初始化）
@@ -50,6 +52,7 @@ from gateways.open_go import (
 # 模型注册表（从 gateways/models.py 下沉；内部对 server 模块为延迟导入，无循环依赖）
 from gateways.models import (
     ModelRegistry,
+    _anthropic_model_window_fields,
     _anthropic_port_models,
     _build_models_list,
     _derive_models_source,
@@ -122,6 +125,12 @@ logger = logging.getLogger(__name__)
 # Module-level timeout constant for target forwarding engine (used in _handle_target_request)
 # Can be monkeypatched in tests for fast timeout simulation
 _TARGET_HTTPX_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
+# 8081 流式 /v1/messages 读取超时：长思考/长生成期间上游可能长时间不发帧，
+# read=600s 避免 300s 读超时打断；connect 仍保持 10s 快速失败。
+_ANTHROPIC_STREAM_TIMEOUT = httpx.Timeout(600.0, connect=10.0)
+# 上游空闲超过该秒数时向客户端下发 Anthropic SSE ping 保活（仅翻译流式分支）
+_ANTHROPIC_SSE_IDLE_PING_SECONDS = 15.0
+_SSE_PING_FRAME = b'event: ping\ndata: {"type":"ping"}\n\n'
 
 # ─── 上游连接重试配置（环境变量可覆盖）───
 # 连接级错误（ReadError/ConnectError/RemoteProtocolError）自动重试次数与退避策略
@@ -141,13 +150,18 @@ _UPSTREAM_RETRYABLE_EXC = _UPSTREAM_IDEMPOTENT_RETRYABLE_EXC
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
 
+def _upstream_retry_delay(attempt: int, base: float = 0.5, cap: float = 8.0) -> float:
+    """指数退避 + full jitter：0-indexed attempt 返回 [0, min(cap, base * 2**attempt)] 均匀随机秒数。"""
+    return random.uniform(0, min(cap, base * (2 ** attempt)))
+
+
 async def _retry_upstream_send(client, req, stream=False, label=""):
     """带退避的上游请求重试包装器。
 
     ConnectError/ConnectTimeout 对所有方法均重试；
     ReadError/RemoteProtocolError 仅对幂等方法（GET/HEAD/OPTIONS/PUT/DELETE）重试，
     避免 POST/PATCH 等非幂等请求在已发出后重复执行。
-    指数退避：base * 2^attempt（上限 _UPSTREAM_RETRY_BACKOFF_MAX）。
+    指数退避 + full jitter：_upstream_retry_delay(attempt, base, cap)。
     其他异常（ReadTimeout、HTTP 错误状态码）不重试，由上层处理。
     """
     raw_method = req.get("method") if isinstance(req, dict) else getattr(req, "method", None)
@@ -162,9 +176,10 @@ async def _retry_upstream_send(client, req, stream=False, label=""):
             return await client.send(req, stream=stream)
         except retryable_exc as exc:
             if attempt < _UPSTREAM_MAX_RETRIES:
-                backoff = min(
-                    _UPSTREAM_RETRY_BACKOFF_BASE * (2 ** attempt),
-                    _UPSTREAM_RETRY_BACKOFF_MAX,
+                backoff = _upstream_retry_delay(
+                    attempt,
+                    base=_UPSTREAM_RETRY_BACKOFF_BASE,
+                    cap=_UPSTREAM_RETRY_BACKOFF_MAX,
                 )
                 logger.warning(
                     f"[{label}] upstream connection error (attempt {attempt + 1}/{_UPSTREAM_MAX_RETRIES + 1}), "
@@ -176,6 +191,55 @@ async def _retry_upstream_send(client, req, stream=False, label=""):
                     f"[{label}] upstream connection failed after {_UPSTREAM_MAX_RETRIES + 1} attempts: {type(exc).__name__}"
                 )
                 raise
+
+
+def _apply_model_extra_headers(headers: dict, model_entry: Optional[dict]) -> None:
+    """把 8081 models[] 条目的 extraHeaders 合并进上游请求头。
+
+    仅作用于该模型命中的转发；不覆盖 hop-by-hop / 长度头（host / content-length /
+    content-type），避免破坏 httpx 构造请求。默认不注入任何头（含 X-GitHub-Api-Version）。
+    """
+    extra = (model_entry or {}).get("extraHeaders")
+    if not isinstance(extra, dict):
+        return
+    reserved = {"host", "content-length", "content-type"}
+    for k, v in extra.items():
+        if isinstance(k, str) and isinstance(v, str) and k.lower() not in reserved:
+            headers[k] = v
+
+
+async def _aiter_bytes_with_idle_ping(resp, idle_seconds: Optional[float] = None):
+    """读取上游 SSE 字节流；上游空闲超过 idle_seconds 时产出一个 Anthropic ping 帧保活。
+
+    ping 帧用 _SSE_PING_FRAME 哨兵标识，调用方直接透传给客户端，不喂给 SSE 转换器。
+    idle_seconds 缺省时实时读取 _ANTHROPIC_SSE_IDLE_PING_SECONDS（便于测试覆盖）。
+    """
+    if idle_seconds is None:
+        idle_seconds = _ANTHROPIC_SSE_IDLE_PING_SECONDS
+    aiter = resp.aiter_bytes().__aiter__()
+    pending = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(aiter.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=idle_seconds)
+            if not done:
+                yield _SSE_PING_FRAME
+                continue
+            task, pending = pending, None
+            try:
+                chunk = task.result()
+            except StopAsyncIteration:
+                return
+            if chunk:
+                yield chunk
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            try:
+                await pending
+            except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                pass
 
 
 def _cleanup_old_log_files(log_file: str, retention_days: int):
@@ -474,7 +538,7 @@ async def lifespan(app):
     # ── usage 持久化：建表 + 启动 60s flush 循环（旁路观测，失败不影响启动）──
     try:
         from gateways import usage_store as _ustore
-        _ustore.init_db()
+        await asyncio.to_thread(_ustore.init_db)
     except Exception as _ue:
         logger.warning(f"usage_store: init skipped: {_ue}")
     usage_flush_task = asyncio.create_task(_usage_flush_loop())
@@ -539,15 +603,15 @@ async def lifespan(app):
     except asyncio.CancelledError:
         pass
     try:
-        _flush_usage_accum()
+        await _async_flush_usage_accum()
     except Exception as _fe:
         logger.warning(f"usage final flush failed: {_fe}")
     try:
-        _flush_anthropic_accum()
+        await _async_flush_anthropic_accum()
     except Exception as _fe:
         logger.warning(f"anthropic usage final flush failed: {_fe}")
     try:
-        _flush_aggregator_accum()
+        await _async_flush_aggregator_accum()
     except Exception as _fe:
         logger.warning(f"aggregator usage final flush failed: {_fe}")
 
@@ -583,7 +647,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     if DEBUG:
         try:
             body = await request.body() if request.method == "POST" else b""
-            logger.debug(f"[{rid}] 422 body preview: {body.decode('utf-8', errors='replace')[:500]}")
+            logger.debug(f"[{rid}] 422 body preview: {sanitize_body_preview(body.decode('utf-8', errors='replace'), limit=500)}")
         except Exception:
             pass
     return _anthropic_error_response(
@@ -731,25 +795,24 @@ def _bump_aggregator_usage(vm_id, port, model, outcome, error_type=None, *, late
         pass
 
 
-def _flush_usage_accum(ustore=None) -> int:
-    """把 _TODAY_ACCUM 的增量 UPSERT 进 SQLite，返回成功落盘的行数。
+def _snapshot_usage_accum():
+    """同步摘走 _TODAY_ACCUM 增量（swap 段，纯内存无 IO）。
 
-    先整体摘走累加器再写库（swap-then-write）：写库期间到达的新请求会累进新的空 dict，
-    不会被后续 clear() 抹掉。任一行写失败只 warning 跳过——用量是旁路观测，
-    丢几条计数远好于把异常抛回调用方（flush loop / lifespan 关闭段）。
+    异步 flush 必须在事件循环线程先调本函数、再把 SQLite 写 offload 到线程，
+    这样写库期间的新请求只会累进新桶，不会与工作线程并发读写同一累加器。
     """
-    if ustore is None:
-        from gateways import usage_store as ustore  # 延迟导入（AGENTS.md §7 跨模块约定）
     targets = _TODAY_ACCUM["targets"]
     models = _TODAY_ACCUM["models"]
     if not targets and not models:
-        return 0
+        return None
     # swap：拿走旧桶，换上空桶（此后的自增都进新桶）
     _TODAY_ACCUM["targets"] = {}
     _TODAY_ACCUM["models"] = {}
+    return targets, models
 
-    from datetime import date as _date
-    today = _date.today().isoformat()
+
+def _write_usage_snapshot(ustore, today, targets, models) -> int:
+    """把已摘走的 _TODAY_ACCUM 增量 UPSERT 进 SQLite（纯阻塞 IO，可在工作线程执行）。"""
     written = 0
     for label, d in targets.items():
         delta = {"requests": d.get("totalRequests", 0), "translated429": d.get("translated429", 0)}
@@ -769,34 +832,102 @@ def _flush_usage_accum(ustore=None) -> int:
     return written
 
 
-def _flush_anthropic_accum() -> int:
-    """把 _ANTHROPIC_ACCUM 增量 UPSERT 进 anthropic_daily；swap-then-write。"""
+def _flush_usage_accum(ustore=None) -> int:
+    """把 _TODAY_ACCUM 的增量 UPSERT 进 SQLite，返回成功落盘的行数。
+
+    先整体摘走累加器再写库（swap-then-write）：写库期间到达的新请求会累进新的空 dict，
+    不会被后续 clear() 抹掉。任一行写失败只 warning 跳过——用量是旁路观测，
+    丢几条计数远好于把异常抛回调用方（flush loop / lifespan 关闭段）。
+    """
+    snap = _snapshot_usage_accum()
+    if snap is None:
+        return 0
+    targets, models = snap
+    if ustore is None:
+        from gateways import usage_store as ustore  # 延迟导入（AGENTS.md §7 跨模块约定）
+    from datetime import date as _date
+    return _write_usage_snapshot(ustore, _date.today().isoformat(), targets, models)
+
+
+async def _async_flush_usage_accum(ustore=None) -> int:
+    """异步 flush：事件循环线程先摘走累加器，再把 SQLite 写 offload 到工作线程。"""
+    snap = _snapshot_usage_accum()
+    if snap is None:
+        return 0
+    targets, models = snap
+    if ustore is None:
+        from gateways import usage_store as ustore
+    from datetime import date as _date
+    return await asyncio.to_thread(_write_usage_snapshot, ustore, _date.today().isoformat(), targets, models)
+
+
+def _snapshot_anthropic_accum():
+    """同步摘走 _ANTHROPIC_ACCUM 增量（swap 段，纯内存无 IO）。"""
     global _ANTHROPIC_ACCUM
     if not any(_ANTHROPIC_ACCUM.values()):
-        return 0
-    from gateways import usage_store as _ustore
+        return None
     accum = dict(_ANTHROPIC_ACCUM)
     _ANTHROPIC_ACCUM = {"totalRequests": 0, "passthroughOk": 0, "passthroughError": 0}
+    return accum
+
+
+def _flush_anthropic_accum() -> int:
+    """把 _ANTHROPIC_ACCUM 增量 UPSERT 进 anthropic_daily；swap-then-write。"""
+    accum = _snapshot_anthropic_accum()
+    if accum is None:
+        return 0
+    from gateways import usage_store as _ustore
     from datetime import date as _date
-    if _ustore.upsert_anthropic_day(_date.today().isoformat(), accum):
-        return 1
-    return 0
+    return 1 if _ustore.upsert_anthropic_day(_date.today().isoformat(), accum) else 0
+
+
+async def _async_flush_anthropic_accum() -> int:
+    """异步 flush：先摘走累加器，再把 SQLite 写 offload 到工作线程。"""
+    accum = _snapshot_anthropic_accum()
+    if accum is None:
+        return 0
+    from gateways import usage_store as _ustore
+    from datetime import date as _date
+    ok = await asyncio.to_thread(_ustore.upsert_anthropic_day, _date.today().isoformat(), accum)
+    return 1 if ok else 0
+
+
+def _snapshot_aggregator_accum():
+    """同步摘走 _AGGREGATOR_ACCUM 增量（swap 段，纯内存无 IO）。"""
+    if not _AGGREGATOR_ACCUM:
+        return None
+    accum = dict(_AGGREGATOR_ACCUM)
+    _AGGREGATOR_ACCUM.clear()
+    return accum
+
+
+def _write_aggregator_snapshot(ustore, today, accum) -> int:
+    """把已摘走的 _AGGREGATOR_ACCUM 增量 UPSERT 进 aggregator_daily（纯阻塞 IO）。"""
+    written = 0
+    for (vm_id, member), delta in accum.items():
+        if ustore.upsert_aggregator_day(today, vm_id, member, delta):
+            written += 1
+    return written
 
 
 def _flush_aggregator_accum() -> int:
     """把 _AGGREGATOR_ACCUM 增量 UPSERT 进 aggregator_daily；swap-then-write。"""
-    if not _AGGREGATOR_ACCUM:
+    accum = _snapshot_aggregator_accum()
+    if accum is None:
         return 0
     from gateways import usage_store as _ustore
     from datetime import date as _date
-    accum = dict(_AGGREGATOR_ACCUM)
-    _AGGREGATOR_ACCUM.clear()
-    today = _date.today().isoformat()
-    written = 0
-    for (vm_id, member), delta in accum.items():
-        if _ustore.upsert_aggregator_day(today, vm_id, member, delta):
-            written += 1
-    return written
+    return _write_aggregator_snapshot(_ustore, _date.today().isoformat(), accum)
+
+
+async def _async_flush_aggregator_accum() -> int:
+    """异步 flush：先摘走累加器，再把 SQLite 写 offload 到工作线程。"""
+    accum = _snapshot_aggregator_accum()
+    if accum is None:
+        return 0
+    from gateways import usage_store as _ustore
+    from datetime import date as _date
+    return await asyncio.to_thread(_write_aggregator_snapshot, _ustore, _date.today().isoformat(), accum)
 
 
 def _nous_sync_once() -> None:
@@ -826,15 +957,15 @@ async def _usage_flush_loop():
     while True:
         await asyncio.sleep(60)
         try:
-            _flush_usage_accum(_ustore)
+            await _async_flush_usage_accum(_ustore)
         except Exception as e:
             logger.warning(f"usage flush loop error: {e}")
         try:
-            _flush_anthropic_accum()
+            await _async_flush_anthropic_accum()
         except Exception as e:
             logger.warning(f"anthropic usage flush loop error: {e}")
         try:
-            _flush_aggregator_accum()
+            await _async_flush_aggregator_accum()
         except Exception as e:
             logger.warning(f"aggregator usage flush loop error: {e}")
 
@@ -2649,6 +2780,7 @@ async def create_message(request: MessagesRequest, raw_request: Request):
         # 未命中则不再有兜底路径（legacy 单端口模式已下线），落到函数尾直接返回 404。
         mapped = _cfg._resolve_model_alias(_MODELS_CFG, original_model)
         if mapped:
+            _model_entry = _cfg._resolve_model_entry(_MODELS_CFG, original_model)
             _fwd_port = int(mapped["port"])
             _downstream_protocol = mapped.get("protocol", "openai")
             _is_stream = bool(body_json.get("stream", False))
@@ -2717,13 +2849,14 @@ async def create_message(request: MessagesRequest, raw_request: Request):
                 for _k in [k for k in _fwd_headers if k.lower() == "x-request-id"]:
                     del _fwd_headers[_k]
                 _fwd_headers["x-request-id"] = request_id
+                _apply_model_extra_headers(_fwd_headers, _model_entry)
                 client = await get_http_client()
                 _req = client.build_request(
                     "POST",
                     f"http://127.0.0.1:{_fwd_port}/v1/messages",
                     headers=_fwd_headers,
                     content=_passthrough_payload,
-                    timeout=_TARGET_HTTPX_TIMEOUT,
+                    timeout=_ANTHROPIC_STREAM_TIMEOUT if _is_stream else _TARGET_HTTPX_TIMEOUT,
                 )
                 _resp = await _retry_upstream_send(client, req=_req, stream=_is_stream, label=_label)
                 if _is_stream:
@@ -3008,13 +3141,14 @@ async def create_message(request: MessagesRequest, raw_request: Request):
                 _fwd_headers["x-conversation-id"] = raw_request.headers["x-conversation-id"]
             if raw_request.headers.get("x-opencode-session"):
                 _fwd_headers["x-opencode-session"] = raw_request.headers["x-opencode-session"]
+            _apply_model_extra_headers(_fwd_headers, _model_entry)
             client = await get_http_client()
             _req = client.build_request(
                 "POST",
                 f"http://127.0.0.1:{_fwd_port}/v1/chat/completions",
                 headers=_fwd_headers,
                 content=openai_payload,
-                timeout=_TARGET_HTTPX_TIMEOUT,
+                timeout=_ANTHROPIC_STREAM_TIMEOUT if _is_stream else _TARGET_HTTPX_TIMEOUT,
             )
             _resp = await _retry_upstream_send(client, req=_req, stream=_is_stream, label=_label)
             if _is_stream:
@@ -3056,7 +3190,10 @@ async def create_message(request: MessagesRequest, raw_request: Request):
                     try:
                         for frame in converter.start():
                             yield frame
-                        async for chunk in _resp.aiter_bytes():
+                        async for chunk in _aiter_bytes_with_idle_ping(_resp):
+                            if chunk is _SSE_PING_FRAME:
+                                yield chunk
+                                continue
                             for line in line_buf.feed(chunk):
                                 if line.startswith(b"data:"):
                                     for frame in converter.feed_data_line(
@@ -3298,6 +3435,7 @@ async def get_model(model_id: str, raw_request: Request):
     if not model_id:
         return await list_models()
     request_id = _get_or_create_request_id(dict(raw_request.headers.items()))
+    _entry = _cfg._resolve_model_entry(_MODELS_CFG, model_id)
     for m in _anthropic_port_models():
         if m.get("id") == model_id or model_id in (m.get("aliases") or []):
             return JSONResponse(
@@ -3306,6 +3444,7 @@ async def get_model(model_id: str, raw_request: Request):
                     "type": "model",
                     "display_name": m.get("display_name") or m["id"],
                     "created_at": "2024-01-01T00:00:00Z",
+                    **_anthropic_model_window_fields(_entry or {}),
                 },
                 status_code=200,
                 headers={"X-Request-Id": request_id},

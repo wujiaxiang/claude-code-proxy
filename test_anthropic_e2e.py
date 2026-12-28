@@ -23,6 +23,7 @@ import json
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import patch
 from typing import Any, Callable, Awaitable
 
 import httpx
@@ -1521,6 +1522,61 @@ def main():
             print(f"FAIL {fn.__name__}: {exc!r}")
     print(f"\n{passed}/{len(tests)} passed")
     return 1 if failed else 0
+
+
+# ============================================================
+# 18. 8081 models[] 可选窗口字段 + extraHeaders + 流超时 600s + 空闲 SSE ping
+# ============================================================
+def test_e2e_18_model_window_extra_headers_and_idle_ping():
+    async def run():
+        async def upstream(method, path, headers, body, writer):
+            # 先立即回响应头，再空闲 0.2s 后发 body，触发翻译流分支的空闲 ping
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            await asyncio.sleep(0.2)
+            writer.write(
+                b'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\r\n\r\n'
+                b'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}\r\n\r\n'
+                b"data: [DONE]\r\n\r\n"
+            )
+            await writer.drain()
+            writer.close()
+
+        orig_send = _srv._retry_upstream_send
+        seen_timeouts = []
+
+        async def spy_send(client, req, stream=False, label=""):
+            seen_timeouts.append((req.extensions.get("timeout") or {}).get("read"))
+            return await orig_send(client, req, stream=stream, label=label)
+
+        async with _loopback_upstream(upstream) as (port, captured):
+            cfg = {"models": [{
+                "name": "claude-sonnet-5",
+                "aliases": ["sonnet-w"],
+                "target": {"port": port, "model": "gpt-6.1-terra"},
+                "contextWindow": 400000, "maxOutputTokens": 128000,
+                "extraHeaders": {"X-Model-Extra": "terra-1"},
+            }]}
+            with patch.object(_srv, "_ANTHROPIC_SSE_IDLE_PING_SECONDS", 0.05), \
+                 patch.object(_srv, "_retry_upstream_send", spy_send):
+                async with _proxy_env(cfg, targets=[]) as client:
+                    r = await client.post("/v1/messages", json={
+                        "model": "sonnet-w", "max_tokens": 64, "stream": True,
+                        "messages": [{"role": "user", "content": "ping"}],
+                    })
+                    assert r.status_code == 200, r.text
+                    assert "event: ping" in r.text, r.text
+                    assert "message_stop" in r.text, r.text
+                    assert seen_timeouts == [600.0], seen_timeouts
+                    assert captured[0]["headers"].get("x-model-extra") == "terra-1", captured[0]["headers"]
+                    assert "x-github-api-version" not in {k.lower() for k in captured[0]["headers"]}
+                    rm = await client.get("/v1/models/sonnet-w")
+                    assert rm.status_code == 200, rm.text
+                    body_m = rm.json()
+                    assert body_m["context_window"] == 400000 and body_m["max_input_tokens"] == 400000, body_m
+                    assert body_m["max_tokens"] == 128000, body_m
+
+    asyncio.run(run())
 
 
 if __name__ == "__main__":

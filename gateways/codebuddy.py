@@ -184,7 +184,7 @@ async def codebuddy_sync_loop() -> None:
     """后台定时同步循环（lifespan 注册，60s 周期）。只读，不触发刷新。"""
     while True:
         try:
-            sync_codebuddy_token()
+            await asyncio.to_thread(sync_codebuddy_token)
         except Exception as e:
             codebuddy_logger.warning(f"codebuddy-sync: 同步异常: {e}")
         await asyncio.sleep(CODEBUDDY_SYNC_INTERVAL_SECONDS)
