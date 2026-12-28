@@ -460,6 +460,19 @@ dashboard「聚合网关」分组的 8080 卡片由前端 `loadAggregateStatus()
 }
 ```
 
+**可选窗口/请求头字段**（2026-12-28，仅 8081 `models[]` 条目）：
+- `contextWindow`（正整数）：`/v1/models` 与 `/v1/models/{id}` 输出 `context_window` 和 `max_input_tokens` 为该值
+- `maxOutputTokens`（正整数）：输出 `max_tokens` 为该值
+- `extraHeaders`（`{str: str}`）：合并到该模型命中的 8081 上游请求头；不覆盖 `host` / `content-length` / `content-type`，默认不注入 `X-GitHub-Api-Version`，也不影响目标端口自身的全局 `extraHeaders`
+
+```jsonc
+{ "name": "claude-sonnet-5", "aliases": ["sonnet"],
+  "target": { "port": 8082, "model": "gpt-6.1-terra" },
+  "contextWindow": 400000, "maxOutputTokens": 128000 }
+```
+
+> 注意：Claude Code 对已识别的 `claude-*` 模型 ID 使用内置窗口表，需在其自身设置中配 `CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000`（及 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=100`）才会按 400K 压缩；未识别的自定义 ID 可用 `CLAUDE_CODE_MAX_CONTEXT_TOKENS=400000`。
+
 **防环约束**：任何 `models[].target.port` 或聚合网关池成员 `port` 不得等于 8081（anthropic-compatible 自身端口），否则配置校验报错。
 
 **管理入口**：dashboard 8081 卡片「✏️ 模型定义」→ `GET/PUT /api/models`（实际操作 anthropic target 嵌套的 models）
